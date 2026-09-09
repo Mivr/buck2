@@ -26,6 +26,7 @@ use buck2_common::init::DaemonStartupConfig;
 use buck2_common::init::SystemWarningConfig;
 use buck2_common::init::Timeout;
 use buck2_common::invocation_paths::InvocationPaths;
+use buck2_common::invocation_roots::find_invocation_roots;
 use buck2_common::io::IoProvider;
 use buck2_common::legacy_configs::cells::BuckConfigBasedCells;
 use buck2_common::legacy_configs::key::BuckconfigKeyRef;
@@ -71,7 +72,9 @@ use buck2_execute_impl::sqlite::materializer_db::MaterializerState;
 use buck2_execute_impl::sqlite::materializer_db::MaterializerStateSqliteDb;
 use buck2_file_watcher::file_watcher::FileWatcher;
 use buck2_fs::cwd::WorkingDirectory;
+use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileNameBuf;
+use buck2_fs::working_dir::AbsWorkingDir;
 use buck2_hash::StdBuckHashMap;
 use buck2_http::HttpClient;
 use buck2_http::HttpClientBuilder;
@@ -202,8 +205,18 @@ pub struct RepoState {
 /// on the first command that requires it.
 #[derive(Allocative)]
 pub struct DaemonStateData {
-    /// State for the repo this daemon serves.
+    /// State for the repo this daemon was started in.
     repo: Arc<RepoState>,
+
+    /// Additional worktree roots served by this daemon (same git repo +
+    /// isolation + config). Each has its own DICE, file watcher, IO, and
+    /// materializer so divergent source trees do not mix.
+    #[allocative(skip)]
+    extra_repos: tokio::sync::Mutex<StdBuckHashMap<AbsNormPathBuf, Arc<RepoState>>>,
+
+    /// Inputs needed to construct extra `RepoState`s after startup.
+    #[allocative(skip)]
+    repo_init: RepoInitContext,
 
     /// The RE connection, managed such that all build commands that are concurrently active uses
     /// the same connection. Once there are no active build commands, the connection will be
@@ -260,6 +273,14 @@ pub struct DaemonStateData {
     /// The isolation value supplied when this daemon started. Every repo served by the daemon uses
     /// it when constructing repo-specific paths.
     pub(crate) isolation: FileNameBuf,
+}
+
+/// Shared daemon pieces used when attaching another worktree as a `RepoState`.
+struct RepoInitContext {
+    fb: FacebookInit,
+    digest_config: DigestConfig,
+    init_ctx: BuckdServerInitPreferences,
+    final_artifact_materialization: FinalArtifactMaterialization,
 }
 
 impl DaemonStateData {
@@ -858,6 +879,13 @@ impl DaemonState {
 
             Ok(Arc::new(DaemonStateData {
                 repo,
+                extra_repos: tokio::sync::Mutex::new(StdBuckHashMap::default()),
+                repo_init: RepoInitContext {
+                    fb,
+                    digest_config,
+                    init_ctx: init_ctx.clone(),
+                    final_artifact_materialization,
+                },
                 re_client_manager,
                 blocking_executor,
                 forkserver,
@@ -889,6 +917,280 @@ impl DaemonState {
         };
         let daemon_listener_span = tracing::Span::current();
         rt.spawn(init_fut.instrument(daemon_listener_span)).await?
+    }
+
+    async fn repo_for_working_dir(
+        &self,
+        client_working_dir: &str,
+    ) -> buck2_error::Result<Arc<RepoState>> {
+        let cwd = AbsNormPathBuf::try_from(client_working_dir.to_owned())?;
+        let roots = find_invocation_roots(&AbsWorkingDir::unchecked_new(cwd))?;
+        let root_path = roots.project_root.root().to_buf();
+        let data = self.data();
+        if root_path.as_path() == data.repo.paths.project_root().root().as_path() {
+            return Ok(data.repo.dupe());
+        }
+        {
+            let extra = data.extra_repos.lock().await;
+            if let Some(repo) = extra.get(&root_path) {
+                return Ok(repo.dupe());
+            }
+        }
+        let paths = InvocationPaths {
+            roots,
+            isolation: data.isolation.clone(),
+        };
+        let created = self.init_additional_repo(paths).await?;
+        let mut extra = data.extra_repos.lock().await;
+        Ok(extra.entry(root_path).or_insert(created).dupe())
+    }
+
+    async fn init_additional_repo(
+        &self,
+        paths: InvocationPaths,
+    ) -> buck2_error::Result<Arc<RepoState>> {
+        let data = self.data();
+        let fb = data.repo_init.fb;
+        let digest_config = data.repo_init.digest_config;
+        let init_ctx = data.repo_init.init_ctx.clone();
+        let final_artifact_materialization = data.repo_init.final_artifact_materialization;
+        let daemon_id = data.daemon_id.dupe();
+        let http_client = data.http_client.dupe();
+        let re_client_manager = data.re_client_manager.dupe();
+
+        let fs = paths.project_root().clone();
+        tracing::info!(
+            "Attaching additional worktree `{}` to this daemon",
+            fs.root()
+        );
+
+        let legacy_cells = BuckConfigBasedCells::parse_with_config_args(&fs, &[]).await?;
+        let cells = &legacy_cells.cell_resolver;
+        let root_config = &legacy_cells
+            .parse_single_cell(cells.root_cell(), &fs)
+            .await?;
+
+        let mut ignore_specs: StdBuckHashMap<CellName, IgnoreSet> = StdBuckHashMap::default();
+        for (cell, _) in cells.cells() {
+            let config = legacy_cells.parse_single_cell(cell, &fs).await?;
+            ignore_specs.insert(
+                cell,
+                IgnoreSet::from_ignore_spec(
+                    config
+                        .get(BuckconfigKeyRef {
+                            section: "project",
+                            property: "ignore",
+                        })
+                        .unwrap_or(""),
+                    cells.is_root_cell(cell),
+                )?,
+            );
+        }
+
+        let disk_state_options = DiskStateOptions::new(root_config)?;
+        let blocking_executor: Arc<dyn BlockingExecutor> =
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                Arc::new(DirectIoExecutor::new(fs.dupe())?)
+            } else {
+                Arc::new(BuckBlockingExecutor::default_concurrency(fs.dupe())?)
+            };
+
+        let cache_dir_path = paths.cache_dir_path();
+        let valid_cache_dirs = paths.valid_cache_dirs();
+
+        let deferred_materializer_configs = {
+            let defer_write_actions = root_config
+                .parse::<RolloutPercentage>(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "defer_write_actions",
+                })?
+                .unwrap_or_else(RolloutPercentage::never)
+                .roll();
+            let ttl_refresh_frequency = root_config
+                .parse(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "ttl_refresh_frequency_seconds",
+                })?
+                .unwrap_or(1800);
+            let ttl_refresh_min_ttl = root_config
+                .parse(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "ttl_refresh_min_ttl_seconds",
+                })?
+                .unwrap_or(3600);
+            let ttl_refresh_enabled = root_config
+                .parse::<RolloutPercentage>(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "ttl_refresh_enabled",
+                })?
+                .unwrap_or_else(RolloutPercentage::never)
+                .roll();
+            let update_access_times =
+                AccessTimesUpdates::try_new_from_config_value(root_config.get(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "update_access_times",
+                }))?;
+            let verbose_materializer_log = root_config
+                .parse(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "verbose_materializer_event_log",
+                })?
+                .unwrap_or(false);
+            let mut clean_stale_config = CleanStaleConfig::from_buck_config(root_config)?;
+            clean_stale_config.suppress_unmaterialize_without_ttl_refresh(ttl_refresh_enabled);
+            let eager_materialization_enabled = root_config
+                .parse::<RolloutPercentage>(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "eager_materialization_enabled",
+                })?
+                .unwrap_or_else(RolloutPercentage::never)
+                .roll();
+            DeferredMaterializerConfigs {
+                materialize_final_artifacts: matches!(
+                    final_artifact_materialization,
+                    FinalArtifactMaterialization::Enabled
+                ),
+                defer_write_actions,
+                ttl_refresh: TtlRefreshConfiguration {
+                    frequency: std::time::Duration::from_secs(ttl_refresh_frequency),
+                    min_ttl: jiff::SignedDuration::from_secs(ttl_refresh_min_ttl),
+                    enabled: ttl_refresh_enabled,
+                },
+                update_access_times,
+                verbose_materializer_log,
+                clean_stale_config,
+                eager_materialization_enabled,
+            }
+        };
+
+        let use_eden_thrift_read = root_config
+            .parse(BuckconfigKeyRef {
+                section: "buck2",
+                property: "use_eden_thrift_read",
+            })?
+            .unwrap_or(cfg!(any(target_os = "macos", target_os = "windows")));
+
+        let (io, _, (materializer_db, materializer_state), incremental_db_state) =
+            futures::future::try_join4(
+                create_io_provider(
+                    fb,
+                    fs.dupe(),
+                    root_config,
+                    digest_config.cas_digest_config(),
+                    init_ctx.enable_trace_io,
+                    use_eden_thrift_read,
+                ),
+                (blocking_executor.dupe() as Arc<dyn BlockingExecutor>).execute_io_inline(|| {
+                    delete_unknown_disk_state(&cache_dir_path, &valid_cache_dirs)
+                }),
+                maybe_initialize_materializer_sqlite_db(
+                    &disk_state_options,
+                    paths.clone(),
+                    blocking_executor.dupe() as Arc<dyn BlockingExecutor>,
+                    root_config,
+                    &deferred_materializer_configs,
+                    digest_config,
+                    &init_ctx,
+                    &daemon_id,
+                ),
+                maybe_initialize_incremental_sqlite_db(
+                    paths.clone(),
+                    blocking_executor.dupe() as Arc<dyn BlockingExecutor>,
+                    root_config,
+                    &daemon_id,
+                ),
+            )
+            .await?;
+
+        let incremental_db_state = Arc::new(incremental_db_state);
+        let materializer_state_identity = materializer_db.as_ref().map(|d| d.identity().clone());
+        let daemon_dispatcher = EventDispatcher::null();
+        let materializer = Self::create_materializer(
+            io.project_root().dupe(),
+            digest_config,
+            paths.buck_out_dir(),
+            re_client_manager,
+            blocking_executor.dupe(),
+            deferred_materializer_configs,
+            materializer_db,
+            materializer_state,
+            http_client,
+            daemon_dispatcher,
+        )?;
+
+        let tenting_acl_provider = create_tenting_acl_provider(fb, paths.project_root());
+        let dice = init_ctx
+            .construct_dice(
+                io.dupe(),
+                digest_config,
+                root_config,
+                tenting_acl_provider,
+                paths.dice_state_path().as_ref(),
+            )
+            .await?;
+
+        let file_watcher = <dyn FileWatcher>::new(
+            fb,
+            paths.project_root(),
+            root_config,
+            cells.dupe(),
+            ignore_specs,
+        )
+        .with_buck_error_context(|| {
+            format!(
+                "Error creating a FileWatcher for project root `{}`",
+                paths.project_root()
+            )
+        })?;
+
+        let use_network_action_output_cache = root_config
+            .parse(BuckconfigKeyRef {
+                section: "buck2",
+                property: "use_network_action_output_cache",
+            })?
+            .unwrap_or(false);
+
+        let detect_eden_restart = root_config
+            .parse(BuckconfigKeyRef {
+                section: "buck2",
+                property: "detect_eden_restart",
+            })?
+            .unwrap_or(false);
+
+        let tags = vec![
+            format!("dice-detect-cycles:{}", dice.detect_cycles().variant_name()),
+            "hash-all-commands:true".to_owned(),
+            format!(
+                "sqlite-materializer-state:{}",
+                disk_state_options.sqlite_materializer_state
+            ),
+            "worktree-slot:true".to_owned(),
+        ];
+
+        Ok(Arc::new(RepoState {
+            paths,
+            dice_manager: ConcurrencyHandler::new(dice),
+            file_watcher,
+            io,
+            materializer,
+            use_network_action_output_cache,
+            disk_state_options,
+            create_unhashed_outputs_lock: Arc::new(Mutex::new(())),
+            materializer_state_identity,
+            previous_command_data: LockedPreviousCommandData::new(),
+            incremental_db_state,
+            buckconfig_metadata: parse_buckconfig_metadata(root_config),
+            tags,
+            system_warning_config: SystemWarningConfig::from_config(root_config)?,
+            detect_eden_restart,
+            clean_scratch_on_idle: root_config
+                .parse::<RolloutPercentage>(BuckconfigKeyRef {
+                    section: "buck2",
+                    property: "clean_scratch_on_idle",
+                })?
+                .unwrap_or_else(RolloutPercentage::never)
+                .roll(),
+        }))
     }
 
     fn create_materializer(
@@ -955,8 +1257,10 @@ impl DaemonState {
         &self,
         dispatcher: EventDispatcher,
         drop_guard: ActiveCommandDropGuard,
+        client_working_dir: &str,
     ) -> buck2_error::Result<BaseServerCommandContext> {
         let data = self.data();
+        let repo = self.repo_for_working_dir(client_working_dir).await?;
 
         dispatcher.instant_event(buck2_data::RestartConfiguration {
             enable_restarter: data.enable_restarter,
@@ -977,7 +1281,7 @@ impl DaemonState {
             .buck_error_context("Error validating buck-out mount")?;
 
         dispatcher.instant_event(buck2_data::TagEvent {
-            tags: data.repo.tags.clone(),
+            tags: repo.tags.clone(),
         });
 
         // Sync any FS changes and invalidate DICE state if necessary.  Get the Eden
@@ -985,15 +1289,15 @@ impl DaemonState {
         // Eden daemon restarted underneath us (which leaves cached state and file handles
         // stale and would otherwise surface as a silent hang).
         let verify_eden_identity = async {
-            if data.repo.detect_eden_restart {
-                data.repo.io.verify_eden_identity().await
+            if repo.detect_eden_restart {
+                repo.io.verify_eden_identity().await
             } else {
                 Ok(())
             }
         };
         let (_, eden_version, ()) = futures::future::try_join3(
-            data.repo.io.settle(),
-            data.repo.io.eden_version(),
+            repo.io.settle(),
+            repo.io.eden_version(),
             verify_eden_identity,
         )
         .await?;
@@ -1003,7 +1307,7 @@ impl DaemonState {
         Ok(BaseServerCommandContext {
             _fb: self.fb,
             events: dispatcher,
-            repo: data.repo.dupe(),
+            repo,
             daemon: data.dupe(),
             _drop_guard: drop_guard,
         })

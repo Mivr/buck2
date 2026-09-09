@@ -179,7 +179,7 @@ impl DaemonShutdown {
     }
 }
 
-#[derive(Allocative)]
+#[derive(Allocative, Clone)]
 pub struct BuckdServerInitPreferences {
     pub detect_cycles: Option<DetectCycles>,
     pub enable_trace_io: bool,
@@ -616,10 +616,10 @@ impl BuckdServer {
             move |req, cancellations| {
                 async move {
                     let result: buck2_error::Result<Res> = try {
-                        let base_context =
-                            daemon_state.prepare_command(dispatch.dupe(), guard).await?;
-
                         let client_ctx = req.client_context()?;
+                        let base_context = daemon_state
+                            .prepare_command(dispatch.dupe(), guard, &client_ctx.working_dir)
+                            .await?;
 
                         let profiling_manager = StarlarkProfilingManager::new(
                             client_ctx.profile_pattern_opts.as_ref(),

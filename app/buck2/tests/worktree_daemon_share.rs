@@ -70,7 +70,24 @@ fn write_tiny_project(dir: &Path) {
          nano_prelude = bundled\n",
     )
     .unwrap();
-    std::fs::write(dir.join("BUCK"), "trivial_build(name = \"hello\")\n").unwrap();
+    std::fs::write(
+        dir.join("defs.bzl"),
+        concat!(
+            "def _echo_impl(ctx):\n",
+            "    out = ctx.actions.write(\"out.txt\", ctx.attrs.text, has_content_based_path = False)\n",
+            "    return [DefaultInfo(default_output = out)]\n",
+            "\n",
+            "echo = rule(impl = _echo_impl, attrs = {\"text\": attrs.string()})\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("BUCK"),
+        "load(\":defs.bzl\", \"echo\")\n\
+         trivial_build(name = \"hello\")\n\
+         echo(name = \"slot\", text = \"base\")\n",
+    )
+    .unwrap();
 }
 
 fn init_repo(dir: &Path) {
@@ -278,6 +295,112 @@ fn rejected_guest_attach_keeps_guest_cwd_on_own_daemon() {
         home_daemon_pid(&main, &share_iso),
         owner_pid,
         "rejected guest attach must not kill the owner daemon"
+    );
+}
+
+fn set_slot_text(dir: &Path, text: &str) {
+    std::fs::write(
+        dir.join("BUCK"),
+        format!(
+            "load(\":defs.bzl\", \"echo\")\n\
+             trivial_build(name = \"hello\")\n\
+             echo(name = \"slot\", text = \"{text}\")\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn build_slot_bytes(dir: &Path, isolation: &str) -> Vec<u8> {
+    let stdout = buck2_ok(dir, isolation, &["build", "//:slot", "--show-output"]);
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.contains("//:slot"))
+        .unwrap_or_else(|| panic!("no //:slot line in:\n{stdout}"));
+    let rel = line.split_whitespace().last().expect("output path");
+    std::fs::read(dir.join(rel))
+        .unwrap_or_else(|e| panic!("read {} from {}: {e}", rel, dir.display()))
+}
+
+#[test]
+fn divergent_worktrees_share_daemon_and_keep_own_outputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    init_repo(&main);
+    let wt = tmp.path().join("wt");
+    run_git(&main, &["worktree", "add", wt.to_str().unwrap()]);
+
+    let share_iso = unique_isolation("wtd");
+    let oracle_iso = unique_isolation("wtdo");
+    let _guard = IsolationGuard {
+        dirs: vec![main.clone(), wt.clone()],
+        isolations: vec![share_iso.clone(), oracle_iso.clone()],
+    };
+
+    set_slot_text(&main, "from-main");
+    set_slot_text(&wt, "from-wt");
+
+    let _ = buck2_ok(&main, &share_iso, &["targets", "//:slot"]);
+    let pid_main = status_pid(&main, &share_iso);
+    let bytes_main = build_slot_bytes(&main, &share_iso);
+    let bytes_wt = build_slot_bytes(&wt, &share_iso);
+    let pid_wt = status_pid(&wt, &share_iso);
+    assert_eq!(
+        pid_main, pid_wt,
+        "divergent source must still share a daemon"
+    );
+    assert_eq!(bytes_main, b"from-main");
+    assert_eq!(bytes_wt, b"from-wt");
+
+    let oracle_main = build_slot_bytes(&main, &oracle_iso);
+    let oracle_wt = {
+        // Isolated oracle for the wt tree uses a distinct isolation dir on that root.
+        build_slot_bytes(&wt, &oracle_iso)
+    };
+    assert_eq!(bytes_main, oracle_main);
+    assert_eq!(bytes_wt, oracle_wt);
+}
+
+#[test]
+fn twenty_divergent_worktrees_share_one_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    init_repo(&main);
+
+    let share_iso = unique_isolation("wt20");
+    let mut dirs = vec![main.clone()];
+    let mut worktrees = Vec::new();
+    for i in 0..20 {
+        let wt = tmp.path().join(format!("w{i:02}"));
+        run_git(&main, &["worktree", "add", wt.to_str().unwrap()]);
+        set_slot_text(&wt, &format!("slot-{i:02}"));
+        dirs.push(wt.clone());
+        worktrees.push(wt);
+    }
+    let _guard = IsolationGuard {
+        dirs,
+        isolations: vec![share_iso.clone()],
+    };
+
+    let _ = buck2_ok(&main, &share_iso, &["targets", "//:slot"]);
+    let mut pids = Vec::new();
+    for (i, wt) in worktrees.iter().enumerate() {
+        let bytes = build_slot_bytes(wt, &share_iso);
+        assert_eq!(
+            bytes,
+            format!("slot-{i:02}").as_bytes(),
+            "worktree {i} must keep its own source"
+        );
+        pids.push(status_pid(wt, &share_iso));
+    }
+    pids.sort();
+    pids.dedup();
+    assert_eq!(
+        pids.len(),
+        1,
+        "20 divergent worktrees must share one daemon, got {pids:?}"
     );
 }
 

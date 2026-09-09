@@ -72,14 +72,17 @@ pub enum RepoId {
 
 impl WorktreeShareIdentity {
     /// Two identities can share a daemon iff they are git worktrees of the same
-    /// repo, with the same isolation dir, config digest, and tree digest.
+    /// repo, with the same isolation dir and config digest.
+    ///
+    /// Source-tree differences are served as extra `RepoState`s inside that
+    /// daemon (one DICE/watcher/materializer per worktree). Config divergence
+    /// still forks a new daemon because startup/cell layout is process-global.
     pub fn can_share_with(&self, other: &Self) -> bool {
         match (&self.repo_id, &other.repo_id) {
             (RepoId::Git { common_dir: a }, RepoId::Git { common_dir: b }) => {
                 a == b
                     && self.isolation == other.isolation
                     && self.config_digest == other.config_digest
-                    && self.tree_digest == other.tree_digest
             }
             _ => false,
         }
@@ -188,30 +191,18 @@ pub fn is_guest_attach(own: &DaemonDir, selected: &DaemonDir) -> bool {
     own.path != selected.path
 }
 
-/// Working directory to send to the daemon that this invocation actually
-/// connected to.
+/// Working directory to send to the daemon.
 ///
-/// Remap only on a successful guest attach. If identities match but guest
-/// attach was rejected (constraint mismatch) and we fail-closed to our own
-/// daemon, `connected_daemon_dir` is that home dir and the client's absolute
-/// cwd must be sent unchanged — otherwise the own daemon rejects
-/// `InvalidWorkingDirectory`.
+/// Always the client's real absolute cwd. A shared daemon serving multiple
+/// worktrees resolves `RepoState` from this path; remapping onto the owner
+/// root would mix divergent source trees.
 pub fn working_dir_for_daemon(
     paths: &InvocationPaths,
     client_abs_cwd: &AbsNormPath,
     connected_daemon_dir: &DaemonDir,
 ) -> buck2_error::Result<AbsNormPathBuf> {
-    let own = paths.daemon_dir()?;
-    if !is_guest_attach(&own, connected_daemon_dir) {
-        return Ok(client_abs_cwd.to_buf());
-    }
-    let common = paths.roots.common_buckd_dir()?;
-    let Some((daemon_root, _)) =
-        project_root_and_isolation_from_daemon_dir(&common, &connected_daemon_dir.path)
-    else {
-        return Ok(client_abs_cwd.to_buf());
-    };
-    Ok(remap_cwd_onto_daemon_root(&daemon_root, &paths.roots.cwd))
+    let _ = (paths, connected_daemon_dir);
+    Ok(client_abs_cwd.to_buf())
 }
 
 /// Map a project-relative cwd onto another worktree's absolute root.
@@ -526,10 +517,10 @@ mod tests {
     }
 
     #[test]
-    fn different_tree_does_not_share() {
+    fn different_tree_still_shares_when_config_matches() {
         let a = git_id("/repo/.git", "v2", "cfg", "tree-a");
         let b = git_id("/repo/.git", "v2", "cfg", "tree-b");
-        assert!(!a.can_share_with(&b));
+        assert!(a.can_share_with(&b));
     }
 
     #[test]
@@ -644,11 +635,11 @@ mod tests {
             isolation: FileNameBuf::unchecked_new("v2"),
         };
         let owner_dir = owner_paths.daemon_dir().unwrap();
-        let remapped = working_dir_for_daemon(&guest_paths, client_cwd, &owner_dir).unwrap();
+        let guest_on_shared = working_dir_for_daemon(&guest_paths, client_cwd, &owner_dir).unwrap();
         assert_eq!(
-            remapped.as_path(),
-            Path::new("/wt-a"),
-            "successful guest attach remaps onto the owner root"
+            guest_on_shared.as_path(),
+            Path::new("/wt-b"),
+            "shared daemon must receive the guest worktree cwd, not the owner root"
         );
     }
 
@@ -777,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_identity_forks_on_source_divergence() {
+    fn compute_identity_source_divergence_still_shares() {
         let tmp = tempfile::tempdir().unwrap();
         let main = tmp.path().join("main");
         std::fs::create_dir(&main).unwrap();
@@ -792,9 +783,10 @@ mod tests {
         let a = compute_identity(&main_abs, "v2");
         let b = compute_identity(&wt_abs, "v2");
         assert!(
-            !a.can_share_with(&b),
-            "dirty worktree must not share: {a:?} vs {b:?}"
+            a.can_share_with(&b),
+            "source divergence with matching config must still share: {a:?} vs {b:?}"
         );
+        assert_ne!(a.tree_digest, b.tree_digest);
     }
 
     #[test]
