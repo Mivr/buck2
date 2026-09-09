@@ -188,26 +188,26 @@ pub fn is_guest_attach(own: &DaemonDir, selected: &DaemonDir) -> bool {
     own.path != selected.path
 }
 
-/// Working directory to send to the daemon.
+/// Working directory to send to the daemon that this invocation actually
+/// connected to.
 ///
-/// A guest worktree's absolute cwd is not under the owner's `ProjectRoot`, so
-/// the daemon would reject it. Compatible trees have the same relative layout:
-/// send `owner_root` + this worktree's project-relative cwd instead.
+/// Remap only on a successful guest attach. If identities match but guest
+/// attach was rejected (constraint mismatch) and we fail-closed to our own
+/// daemon, `connected_daemon_dir` is that home dir and the client's absolute
+/// cwd must be sent unchanged — otherwise the own daemon rejects
+/// `InvalidWorkingDirectory`.
 pub fn working_dir_for_daemon(
     paths: &InvocationPaths,
     client_abs_cwd: &AbsNormPath,
+    connected_daemon_dir: &DaemonDir,
 ) -> buck2_error::Result<AbsNormPathBuf> {
     let own = paths.daemon_dir()?;
-    let selected = match resolve_connect_daemon_dir(paths) {
-        Ok(dir) => dir,
-        Err(_) => return Ok(client_abs_cwd.to_buf()),
-    };
-    if !is_guest_attach(&own, &selected) {
+    if !is_guest_attach(&own, connected_daemon_dir) {
         return Ok(client_abs_cwd.to_buf());
     }
     let common = paths.roots.common_buckd_dir()?;
     let Some((daemon_root, _)) =
-        project_root_and_isolation_from_daemon_dir(&common, &selected.path)
+        project_root_and_isolation_from_daemon_dir(&common, &connected_daemon_dir.path)
     else {
         return Ok(client_abs_cwd.to_buf());
     };
@@ -606,6 +606,50 @@ mod tests {
             &daemon_dir("/buckd/wt-a/v2"),
             &daemon_dir("/buckd/wt-a/v2")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_dir_uses_connected_daemon_not_identity_resolution() {
+        use buck2_core::fs::project::ProjectRoot;
+        use buck2_core::fs::project_rel_path::ProjectRelativePath;
+
+        use crate::invocation_roots::InvocationRoots;
+
+        let guest_root = AbsNormPathBuf::try_from("/wt-b".to_owned()).unwrap();
+        let guest_paths = InvocationPaths {
+            roots: InvocationRoots {
+                project_root: ProjectRoot::new_unchecked(guest_root.clone()),
+                cwd: ProjectRelativePath::empty().to_buf(),
+            },
+            isolation: FileNameBuf::unchecked_new("v2"),
+        };
+        let own = guest_paths.daemon_dir().unwrap();
+        let client_cwd = AbsNormPath::new("/wt-b").unwrap();
+
+        let local = working_dir_for_daemon(&guest_paths, client_cwd, &own).unwrap();
+        assert_eq!(
+            local.as_path(),
+            Path::new("/wt-b"),
+            "fail-closed to own daemon must keep the guest cwd"
+        );
+
+        let owner_paths = InvocationPaths {
+            roots: InvocationRoots {
+                project_root: ProjectRoot::new_unchecked(
+                    AbsNormPathBuf::try_from("/wt-a".to_owned()).unwrap(),
+                ),
+                cwd: ProjectRelativePath::empty().to_buf(),
+            },
+            isolation: FileNameBuf::unchecked_new("v2"),
+        };
+        let owner_dir = owner_paths.daemon_dir().unwrap();
+        let remapped = working_dir_for_daemon(&guest_paths, client_cwd, &owner_dir).unwrap();
+        assert_eq!(
+            remapped.as_path(),
+            Path::new("/wt-a"),
+            "successful guest attach remaps onto the owner root"
+        );
     }
 
     #[cfg(unix)]

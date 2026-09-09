@@ -17,6 +17,7 @@ use buck2_cli_proto::client_context::HostArchOverride as GrpcHostArchOverride;
 use buck2_cli_proto::client_context::HostPlatformOverride as GrpcHostPlatformOverride;
 use buck2_cli_proto::client_context::PreemptibleWhen as GrpcPreemptibleWhen;
 use buck2_common::argv::Argv;
+use buck2_common::daemon_dir::DaemonDir;
 use buck2_common::init::LogDownloadMethod;
 use buck2_common::invocation_paths::InvocationPaths;
 use buck2_common::invocation_paths_result::InvocationPathsResult;
@@ -69,6 +70,11 @@ pub struct ClientCommandContext<'a> {
     pub(crate) client_metadata: Vec<ClientMetadata>,
     pub(crate) isolation: FileNameBuf,
     pub(crate) agent_context: Vec<AgentContextEntry>,
+    /// Daemon dir of the process this invocation connected to. Set after
+    /// `connect_buckd`. Cwd remap uses this, not a fresh identity resolution,
+    /// so a rejected guest attach that fail-closes home does not send the
+    /// owner's path to our own daemon.
+    connected_daemon_dir: Option<DaemonDir>,
 }
 
 impl<'a> ClientCommandContext<'a> {
@@ -107,7 +113,12 @@ impl<'a> ClientCommandContext<'a> {
             client_metadata,
             isolation,
             agent_context,
+            connected_daemon_dir: None,
         }
+    }
+
+    pub fn set_connected_daemon_dir(&mut self, daemon_dir: DaemonDir) {
+        self.connected_daemon_dir = Some(daemon_dir);
     }
 
     /// Check whether the expanded argv (after flagfile expansion) contains a `--` separator.
@@ -254,9 +265,11 @@ impl<'a> ClientCommandContext<'a> {
         #[buck2(tag = Input)]
         struct CurrentDirIsNotUtf8;
 
-        let working_dir = match self.paths() {
-            Ok(paths) => worktree_share::working_dir_for_daemon(paths, self.working_dir.path())?,
-            Err(_) => self.working_dir.path().to_buf(),
+        let working_dir = match (self.paths(), self.connected_daemon_dir.as_ref()) {
+            (Ok(paths), Some(connected)) => {
+                worktree_share::working_dir_for_daemon(paths, self.working_dir.path(), connected)?
+            }
+            _ => self.working_dir.path().to_buf(),
         };
         Ok(ClientContext {
             working_dir: working_dir

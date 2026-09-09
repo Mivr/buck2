@@ -263,6 +263,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                     return ExitResult::err_with_exit_code(e, ExitCode::ConnectError);
                 }
             };
+            ctx.set_connected_daemon_dir(buckd.daemon_dir().clone());
 
             events_ctx.daemon_pid = Some(buckd.daemon_pid);
             events_ctx.cgroup_path_of_buck2_daemon = buckd.cgroup_path_of_buck2_daemon.clone();

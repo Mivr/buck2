@@ -76,6 +76,10 @@ impl BuckdClientConnector {
     pub fn daemon_constraints(&self) -> &buck2_cli_proto::DaemonConstraints {
         &self.client.constraints
     }
+
+    pub fn daemon_dir(&self) -> &DaemonDir {
+        &self.client.daemon_dir
+    }
 }
 
 pub struct BuckdLifecycleLock {

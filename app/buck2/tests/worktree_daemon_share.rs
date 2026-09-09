@@ -87,15 +87,41 @@ fn init_repo(dir: &Path) {
 }
 
 fn buck2(dir: &Path, isolation: &str, args: &[&str]) -> Output {
+    buck2_with_env(dir, isolation, &[], args)
+}
+
+fn buck2_with_env(
+    dir: &Path,
+    isolation: &str,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> Output {
     let mut cmd_args = vec!["--isolation-dir", isolation];
     cmd_args.extend_from_slice(args);
     // ast-grep-ignore: rust/buck2-no-command-new
-    Command::new(buck2_bin())
-        .args(&cmd_args)
+    let mut cmd = Command::new(buck2_bin());
+    cmd.args(&cmd_args)
         .env("NANO_PRELUDE", nano_prelude_dir())
-        .current_dir(dir)
-        .output()
-        .expect("spawn buck2")
+        .current_dir(dir);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn buck2")
+}
+
+fn home_daemon_pid(project_root: &Path, isolation: &str) -> i64 {
+    let home = std::env::var("HOME").expect("HOME");
+    let abs = project_root.canonicalize().unwrap();
+    let rel = abs.strip_prefix("/").unwrap();
+    let info = Path::new(&home)
+        .join(".buck/buckd")
+        .join(rel)
+        .join(isolation)
+        .join("buckd.info");
+    let text =
+        std::fs::read_to_string(&info).unwrap_or_else(|e| panic!("read {}: {e}", info.display()));
+    let v: serde_json::Value = serde_json::from_str(&text).expect("buckd.info json");
+    v["pid"].as_i64().expect("pid")
 }
 
 fn buck2_ok(dir: &Path, isolation: &str, args: &[&str]) -> String {
@@ -199,6 +225,60 @@ fn worktrees_share_fork_rejoin_and_match_isolated_oracle() {
     let oracle_out2 = buck2_ok(&main, &oracle_iso, &["targets", "//:hello"]);
     let shared_out2 = buck2_ok(&main, &share_iso, &["targets", "//:hello"]);
     assert_eq!(shared_out2.trim(), oracle_out2.trim());
+}
+
+#[test]
+fn rejected_guest_attach_keeps_guest_cwd_on_own_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    init_repo(&main);
+    let wt = tmp.path().join("wt");
+    run_git(&main, &["worktree", "add", wt.to_str().unwrap()]);
+
+    let share_iso = unique_isolation("wtr");
+    let _guard = IsolationGuard {
+        dirs: vec![main.clone(), wt.clone()],
+        isolations: vec![share_iso.clone()],
+    };
+
+    let _ = buck2_ok(&main, &share_iso, &["targets", "//:hello"]);
+    let owner_pid = home_daemon_pid(&main, &share_iso);
+
+    // Identities still match (disk configs unchanged). SANDCASTLE_ID changes
+    // client daemon constraints so guest attach is rejected and we fail-closed
+    // to this worktree's own daemon. The command must keep the guest cwd.
+    let sandcastle = format!("worktree-share-reject-{}", std::process::id());
+    let output = buck2_with_env(
+        &wt,
+        &share_iso,
+        &[("SANDCASTLE_ID", sandcastle.as_str())],
+        &["targets", "//:hello"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "rejected guest attach must still succeed on the own daemon\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.to_lowercase().contains("invalid working directory"),
+        "own daemon must accept the guest cwd, stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("root//:hello"),
+        "expected targets output, got {stdout}"
+    );
+    let guest_home_pid = home_daemon_pid(&wt, &share_iso);
+    assert_ne!(
+        guest_home_pid, owner_pid,
+        "constraint mismatch must fail-closed to a new home daemon"
+    );
+    assert_eq!(
+        home_daemon_pid(&main, &share_iso),
+        owner_pid,
+        "rejected guest attach must not kill the owner daemon"
+    );
 }
 
 struct IsolationGuard {
