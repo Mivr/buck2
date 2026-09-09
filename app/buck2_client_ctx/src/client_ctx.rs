@@ -20,9 +20,9 @@ use buck2_common::argv::Argv;
 use buck2_common::init::LogDownloadMethod;
 use buck2_common::invocation_paths::InvocationPaths;
 use buck2_common::invocation_paths_result::InvocationPathsResult;
+use buck2_common::worktree_share;
 use buck2_core::error::buck2_hard_error_env;
 use buck2_core::error::buck2_show_soft_errors_env;
-use buck2_error::BuckErrorContext;
 use buck2_event_observer::verbosity::Verbosity;
 use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::working_dir::AbsWorkingDir;
@@ -254,12 +254,15 @@ impl<'a> ClientCommandContext<'a> {
         #[buck2(tag = Input)]
         struct CurrentDirIsNotUtf8;
 
+        let working_dir = match self.paths() {
+            Ok(paths) => worktree_share::working_dir_for_daemon(paths, self.working_dir.path())?,
+            Err(_) => self.working_dir.path().to_buf(),
+        };
         Ok(ClientContext {
-            working_dir: self
-                .working_dir
-                .path()
+            working_dir: working_dir
+                .as_path()
                 .to_str()
-                .buck_error_context(CurrentDirIsNotUtf8.to_string())?
+                .ok_or(CurrentDirIsNotUtf8)?
                 .to_owned(),
             config_overrides: Default::default(),
             host_platform: Default::default(),

@@ -32,6 +32,7 @@ use buck2_common::client_utils::retrying;
 use buck2_common::daemon_dir::DaemonDir;
 use buck2_common::init::DaemonStartupConfig;
 use buck2_common::invocation_paths::InvocationPaths;
+use buck2_common::worktree_share;
 use buck2_core::buck2_env;
 use buck2_data::DaemonWasStartedReason;
 use buck2_error::BuckErrorContext;
@@ -636,7 +637,10 @@ impl BootstrapBuckdClient {
         options: BuckdConnectOptions,
         events_ctx: &mut EventsCtx,
     ) -> buck2_error::Result<Self> {
-        let daemon_dir = paths.daemon_dir()?;
+        let daemon_dir = match worktree_share::resolve_connect_daemon_dir(paths) {
+            Ok(dir) => dir,
+            Err(_) => paths.daemon_dir()?,
+        };
 
         fs_util::create_dir_all(&daemon_dir.path)
             .with_buck_error_context(|| format!("Error creating daemon dir: {daemon_dir}"))?;
@@ -783,7 +787,21 @@ async fn establish_connection_inner(
     events_ctx: &mut EventsCtx,
 ) -> buck2_error::Result<BootstrapBuckdClient> {
     let constraints = &options.constraints;
-    let daemon_dir = paths.daemon_dir()?;
+    let own_daemon_dir = paths.daemon_dir()?;
+    if let Ok(selected) = worktree_share::resolve_connect_daemon_dir(paths) {
+        if worktree_share::is_guest_attach(&own_daemon_dir, &selected) {
+            // Compatible worktree already has a live daemon. Attach as a guest:
+            // never kill that daemon on constraint mismatch; fail closed to our
+            // own daemon dir instead.
+            if let ConnectBeforeRestart::Accepted(client) =
+                try_connect_existing_before_acquiring_lifecycle_lock(&selected, constraints).await
+            {
+                maybe_kill_leftover_home_daemon(&own_daemon_dir, client.pid()).await;
+                return Ok(client);
+            }
+        }
+    }
+    let daemon_dir = own_daemon_dir;
 
     let res = deadline
         .half()?
@@ -966,6 +984,24 @@ async fn start_new_buckd_and_connect(
 enum ConnectBeforeRestart {
     Accepted(BootstrapBuckdClient),
     Rejected,
+}
+
+/// After a guest attach, drop this worktree's leftover home daemon if it is
+/// still running. That is the reconverge path: live daemon count falls back to
+/// the number of distinct incompatible states.
+async fn maybe_kill_leftover_home_daemon(own_daemon_dir: &DaemonDir, keep_pid: i64) {
+    let Ok(Some(info)) = BuckdProcessInfo::load_if_exists(own_daemon_dir) else {
+        return;
+    };
+    if info.info.pid == keep_pid {
+        return;
+    }
+    tracing::debug!(
+        "killing leftover home daemon pid {} after rejoining pid {}",
+        info.info.pid,
+        keep_pid
+    );
+    let _ = info.hard_kill().await;
 }
 
 /// Connect to buckd before attempt to restart the server.

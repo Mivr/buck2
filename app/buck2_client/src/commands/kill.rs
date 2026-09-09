@@ -18,6 +18,7 @@ use buck2_client_ctx::daemon::client::BuckdLifecycleLock;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::startup_deadline::StartupDeadline;
+use buck2_common::worktree_share;
 
 /// Kill the buck daemon.
 ///
@@ -41,7 +42,11 @@ impl BuckSubcommand for KillCommand {
         ctx: ClientCommandContext<'_>,
         _events_ctx: &mut EventsCtx,
     ) -> ExitResult {
-        let daemon_dir = ctx.paths()?.daemon_dir()?;
+        let paths = ctx.paths()?;
+        let daemon_dir = match worktree_share::resolve_connect_daemon_dir(paths) {
+            Ok(dir) => dir,
+            Err(_) => paths.daemon_dir()?,
+        };
 
         let lifecycle_lock = BuckdLifecycleLock::lock_with_timeout(
             daemon_dir.clone(),
