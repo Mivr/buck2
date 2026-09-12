@@ -413,6 +413,7 @@ pub struct CommandExecutionRequest {
     /// ignoring the inherited `network_access` policy; no effect on RE. Set by the test
     /// orchestrator's `disable_local_network_isolation`, which explains the rationale.
     disable_local_network_isolation: bool,
+    pub skip_cache_read: bool,
 }
 
 impl CommandExecutionRequest {
@@ -452,7 +453,13 @@ impl CommandExecutionRequest {
             skip_resource_control: false,
             network_access: None,
             disable_local_network_isolation: false,
+            skip_cache_read: false,
         }
+    }
+
+    pub fn with_skip_cache_read(mut self, skip_cache_read: bool) -> Self {
+        self.skip_cache_read = skip_cache_read;
+        self
     }
 
     pub fn paths(&self) -> &CommandExecutionPaths {

@@ -91,6 +91,8 @@ use crate::actions::execute::dice_data::GetReClient;
 use crate::actions::execute::error::ExecuteError;
 use crate::actions::impls::run_action_knobs::HasRunActionKnobs;
 use crate::actions::impls::run_action_knobs::RunActionKnobs;
+use crate::actions::rewind::ActionRewindCoordinator;
+use crate::actions::rewind::HasActionRewindCoordinator;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
 
@@ -333,6 +335,7 @@ impl<'d> HasActionExecutor<'d> for DiceComputations<'d> {
         let http_client = self.per_transaction_data().get_http_client();
         let mergebase = self.per_transaction_data().get_mergebase();
         let invalidation_tracking_enabled = self.get_invalidation_tracking_config().enabled;
+        let action_rewind_coordinator = self.per_transaction_data().get_action_rewind_coordinator();
 
         Ok(BuckActionExecutor::new(
             CommandExecutor::new(
@@ -355,6 +358,7 @@ impl<'d> HasActionExecutor<'d> for DiceComputations<'d> {
             mergebase,
             invalidation_tracking_enabled,
             output_trees_download_config,
+            action_rewind_coordinator,
         ))
     }
 }
@@ -372,6 +376,7 @@ pub struct BuckActionExecutor<'d> {
     mergebase: &'d Mergebase,
     invalidation_tracking_enabled: bool,
     output_trees_download_config: OutputTreesDownloadConfig,
+    action_rewind_coordinator: Option<Arc<ActionRewindCoordinator>>,
 }
 
 impl<'d> BuckActionExecutor<'d> {
@@ -388,6 +393,7 @@ impl<'d> BuckActionExecutor<'d> {
         mergebase: &'d Mergebase,
         invalidation_tracking_enabled: bool,
         output_trees_download_config: OutputTreesDownloadConfig,
+        action_rewind_coordinator: Option<Arc<ActionRewindCoordinator>>,
     ) -> Self {
         BuckActionExecutor {
             command_executor,
@@ -402,6 +408,7 @@ impl<'d> BuckActionExecutor<'d> {
             mergebase,
             invalidation_tracking_enabled,
             output_trees_download_config,
+            action_rewind_coordinator,
         }
     }
 
@@ -533,6 +540,9 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
         request: &CommandExecutionRequest,
         prepared_action: &PreparedAction,
     ) -> ControlFlow<CommandExecutionResult, CommandExecutionManager> {
+        if self.is_action_rewinding() {
+            return ControlFlow::Continue(manager);
+        }
         let action = self.target();
         self.executor
             .command_executor
@@ -555,6 +565,9 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
         request: &CommandExecutionRequest,
         prepared_action: &PreparedAction,
     ) -> ControlFlow<CommandExecutionResult, CommandExecutionManager> {
+        if self.is_action_rewinding() {
+            return ControlFlow::Continue(manager);
+        }
         let action = self.target();
         self.executor
             .command_executor
@@ -740,6 +753,13 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
 
     fn output_trees_download_config(&self) -> &OutputTreesDownloadConfig {
         &self.executor.output_trees_download_config
+    }
+
+    fn is_action_rewinding(&self) -> bool {
+        self.executor
+            .action_rewind_coordinator
+            .as_ref()
+            .map_or(false, |c| c.is_action_rewinding(self.action.key()))
     }
 }
 

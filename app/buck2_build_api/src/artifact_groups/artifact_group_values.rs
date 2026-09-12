@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use allocative::Allocative;
 use buck2_artifact::artifact::artifact_type::Artifact;
+use buck2_artifact::artifact::artifact_type::BaseArtifactKind;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
@@ -20,9 +21,12 @@ use buck2_execute::artifact::artifact_dyn::ArtifactDyn;
 use buck2_execute::artifact::group::artifact_group_values_dyn::ArtifactGroupValuesDyn;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::digest_config::DigestConfig;
+use buck2_execute::directory::ActionDirectoryBuilder;
 use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::directory::INTERNER;
 use buck2_execute::directory::LazyActionDirectoryBuilder;
+use buck2_execute::directory::extract_artifact_value;
+use buck2_execute::directory::insert_artifact;
 use buck2_execute::directory::insert_artifact_lazy;
 use buck2_hash::BuckMutSet;
 use dupe::Dupe;
@@ -91,6 +95,87 @@ impl ArtifactGroupValues {
             children: Vec::new(),
             directory: None,
         }))
+    }
+
+    pub fn with_rewound_values(
+        &self,
+        coordinator: &crate::actions::rewind::ActionRewindCoordinator,
+        artifact_fs: &ArtifactFs,
+        digest_config: DigestConfig,
+    ) -> buck2_error::Result<Self> {
+        let mut any_changed = false;
+        let mut new_values = SmallVec::with_capacity(self.0.values.len());
+
+        for (artifact, value) in self.0.values.iter() {
+            if let Some(action_key) = artifact.action_key() {
+                if let Some(outputs) = coordinator.get_rewound_outputs(action_key) {
+                    let (base, projection) = artifact.as_parts();
+                    if let BaseArtifactKind::Build(built) = base {
+                        if let Some(base_value) = outputs.get(built.get_path()) {
+                            let new_value_opt = if projection.is_empty() {
+                                Some(base_value.dupe())
+                            } else {
+                                let base_content_based_path_hash =
+                                    base_value.content_based_path_hash();
+                                if let Ok(base_path) = artifact_fs.resolve_build(
+                                    built.get_path(),
+                                    Some(&base_content_based_path_hash),
+                                ) {
+                                    let projected_path = base_path.join(projection);
+                                    let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
+                                    if insert_artifact(&mut builder, base_path, base_value).is_ok() {
+                                        if let Ok(Some(val)) = extract_artifact_value(
+                                            &builder,
+                                            &projected_path,
+                                            digest_config,
+                                        ) {
+                                            Some(val.with_content_based_path_hash(
+                                                base_content_based_path_hash,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some(new_value) = new_value_opt {
+                                if &new_value != value {
+                                    new_values.push((artifact.clone(), new_value));
+                                    any_changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            new_values.push((artifact.clone(), value.dupe()));
+        }
+
+        let mut new_children = Vec::with_capacity(self.0.children.len());
+        for child in self.0.children.iter() {
+            let new_child = child.with_rewound_values(coordinator, artifact_fs, digest_config)?;
+            if !Arc::ptr_eq(&new_child.0, &child.0) {
+                any_changed = true;
+            }
+            new_children.push(new_child);
+        }
+
+        if !any_changed {
+            return Ok(self.dupe());
+        }
+
+        if self.0.directory.is_none() && new_children.is_empty() && new_values.len() == 1 {
+            let (art, val) = new_values.into_iter().next().unwrap();
+            return Ok(Self::from_artifact(art, val));
+        }
+
+        Self::new(new_values, new_children, artifact_fs, digest_config)
     }
 
     pub fn add_to_directory(
@@ -384,5 +469,67 @@ mod tests {
 
         let all = ArtifactGroupValues::iter_many([&r1, &r2]).collect::<Vec<_>>();
         assert_eq!(all, vec![&a1, &a2, &a3]);
+    }
+
+    #[test]
+    fn test_with_rewound_values_corrupts_projected_artifact() {
+        use buck2_common::file_ops::metadata::FileMetadata;
+        use buck2_common::file_ops::metadata::TrackedFileDigest;
+        use buck2_core::cells::cell_root_path::CellRootPathBuf;
+        use buck2_core::cells::name::CellName;
+        use buck2_core::cells::CellResolver;
+        use buck2_core::fs::project::ProjectRootTemp;
+        use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+        use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+
+        use crate::actions::execute::action_executor::ActionOutputs;
+
+        let target =
+            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
+        let built = BuildArtifact::testing_new(target.dupe(), "my_dir", ActionIndex::new(0));
+        let projected =
+            Artifact::from(built.dupe()).project(ForwardRelativePath::unchecked_new("subfile.txt"), false);
+
+        let digest_config = DigestConfig::testing_default();
+        let file_val = ArtifactValue::file(FileMetadata {
+            digest: TrackedFileDigest::from_content(
+                b"file_content",
+                digest_config.cas_digest_config(),
+            ),
+            is_executable: false,
+        });
+
+        let original_values =
+            ArtifactGroupValues::from_artifact(projected.clone(), file_val.clone());
+
+        let dir_val = ArtifactValue::dir(digest_config.empty_directory());
+        let rewound_outputs = ActionOutputs::from_single(built.get_path().dupe(), dir_val.clone());
+
+        let coordinator = crate::actions::rewind::ActionRewindCoordinator::new();
+        coordinator.record_rewound_outputs(built.key(), rewound_outputs);
+
+        let cell_resolver = CellResolver::testing_with_name_and_path(
+            CellName::testing_new("cell"),
+            CellRootPathBuf::new(ProjectRelativePathBuf::unchecked_new("cell-path".into())),
+        );
+        let artifact_fs = ArtifactFs::new(
+            cell_resolver,
+            buck2_core::fs::buck_out_path::BuckOutPathResolver::new(
+                ProjectRelativePathBuf::unchecked_new("buck-out/v2".into()),
+            ),
+            ProjectRootTemp::new().unwrap().path().dupe(),
+        );
+
+        let updated = original_values
+            .with_rewound_values(&coordinator, &artifact_fs, digest_config)
+            .unwrap();
+
+        let (_, updated_val) = updated.iter().next().unwrap();
+        // The projected artifact should NOT be given the directory's ArtifactValue!
+        // But with_rewound_values blindly matches built.get_path() and replaces the projected file value with dir_val.
+        assert_ne!(
+            updated_val, &dir_val,
+            "Bug: with_rewound_values replaced projected artifact value with base directory ArtifactValue!"
+        );
     }
 }

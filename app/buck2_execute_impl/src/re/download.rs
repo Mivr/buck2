@@ -36,6 +36,8 @@ use buck2_execute::execute::kind::RemoteCommandExecutionDetails;
 use buck2_execute::execute::manager::CommandExecutionManager;
 use buck2_execute::execute::manager::CommandExecutionManagerExt;
 use buck2_execute::execute::manager::CommandExecutionManagerWithClaim;
+use buck2_execute::execute::lost_input::is_lost_input_error;
+use buck2_execute::execute::lost_input::to_lost_input_error;
 use buck2_execute::execute::output::CommandStdStreams;
 use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionOutputRef;
@@ -323,6 +325,12 @@ impl CasDownloader<'_> {
                     Err(e) => {
                         let error: buck2_error::Error =
                             e.context(format!("action_digest={}", details.action_digest));
+                        if is_lost_input_error(&error) {
+                            let lost_err = to_lost_input_error(&error);
+                            return ControlFlow::Break(DownloadResult::Result(
+                                manager.error_classified("extract_artifacts_lost_input", lost_err, CommandExecutionErrorType::LostInput),
+                            ));
+                        }
                         let is_storage_resource_exhausted = error
                             .find_typed_context::<RemoteExecutionError>()
                             .is_some_and(|re_client_error| {
@@ -362,9 +370,18 @@ impl CasDownloader<'_> {
                     let outputs = match outputs {
                         Ok(outputs) => outputs,
                         Err(e) => {
+                            let error = e.context(format!("action_digest={}", details.action_digest));
+                            if is_lost_input_error(&error) {
+                                let lost_err = to_lost_input_error(&error);
+                                return ControlFlow::Break(DownloadResult::Result(manager.error_classified(
+                                    "materialize_outputs_lost_input",
+                                    lost_err,
+                                    CommandExecutionErrorType::LostInput,
+                                )));
+                            }
                             return ControlFlow::Break(DownloadResult::Result(manager.error(
                                 "materialize_outputs",
-                                e.context(format!("action_digest={}", details.action_digest)),
+                                error,
                             )));
                         }
                     };

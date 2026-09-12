@@ -64,6 +64,9 @@ use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::request::NetworkAccess;
+use buck2_execute::execute::lost_input::is_lost_input_error;
+use buck2_execute::execute::lost_input::to_lost_input_error;
+use buck2_execute::execute::result::CommandExecutionErrorType;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::knobs::ExecutorGlobalKnobs;
@@ -597,7 +600,17 @@ impl LocalExecutor {
             Ok((scratch_path, input_materialization_duration)) => {
                 (scratch_path, input_materialization_duration)
             }
-            Err(e) => return manager.error("materialize_inputs_failed", e),
+            Err(e) => {
+                if is_lost_input_error(&e) {
+                    let lost_err = to_lost_input_error(&e);
+                    return manager.error_classified(
+                        "materialize_inputs_failed",
+                        lost_err,
+                        CommandExecutionErrorType::LostInput,
+                    );
+                }
+                return manager.error("materialize_inputs_failed", e);
+            }
         };
 
         manager.start_waiting_category(WaitingCategory::Unknown);
@@ -1554,7 +1567,18 @@ async fn check_inputs(
 
     match res {
         Ok(()) => ControlFlow::Continue(manager),
-        Err(err) => ControlFlow::Break(manager.error("local_check_inputs", err)),
+        Err(err) => {
+            if is_lost_input_error(&err) {
+                let lost_err = to_lost_input_error(&err);
+                ControlFlow::Break(manager.error_classified(
+                    "local_check_inputs",
+                    lost_err,
+                    CommandExecutionErrorType::LostInput,
+                ))
+            } else {
+                ControlFlow::Break(manager.error("local_check_inputs", err))
+            }
+        }
     }
 }
 

@@ -98,6 +98,7 @@ pub mod execute;
 pub mod impls;
 pub mod query;
 pub mod registry;
+pub mod rewind;
 
 /// Represents an unregistered 'Action' that will be registered into the 'Actions' module.
 /// The 'UnregisteredAction' is not executable until it is registered, upon which it becomes an
@@ -349,6 +350,10 @@ pub trait ActionExecutionCtx: Send + Sync {
     fn http_client(&self) -> &HttpClient;
 
     fn output_trees_download_config(&self) -> &OutputTreesDownloadConfig;
+
+    fn is_action_rewinding(&self) -> bool {
+        false
+    }
 }
 
 #[derive(buck2_error::Error, Debug)]

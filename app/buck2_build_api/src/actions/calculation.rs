@@ -54,7 +54,6 @@ use dice::ValueSerialize;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
 use dupe::ResultDupedErrExt;
-use dupe::ResultDupedExt;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use pagable::Pagable;
@@ -63,6 +62,8 @@ use ref_cast::RefCast;
 use smallvec::SmallVec;
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
+
+use buck2_execute::digest_config::HasDigestConfig;
 
 use crate::actions::RegisteredAction;
 use crate::actions::artifact::get_artifact_fs::GetArtifactFs;
@@ -74,6 +75,7 @@ use crate::actions::execute::action_executor::ActionOutputs;
 use crate::actions::execute::action_executor::BuckActionExecutor;
 use crate::actions::execute::action_executor::HasActionExecutor;
 use crate::actions::execute::error::ExecuteError;
+use crate::actions::rewind::HasActionRewindCoordinator;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
 use crate::artifact_groups::calculation::ensure_artifact_group_staged;
@@ -101,22 +103,21 @@ async fn build_action_impl(
         // pointing at the same underlying action. We need to make sure that
         // underlying action only gets called once, so call build_action once
         // again with the new key to get DICE deduplication.
-        return ActionCalculation::build_action(ctx, action.key())
-            .await
-            .duped();
+        return ActionCalculation::build_action(ctx, action.key()).await;
     }
 
     build_action_no_redirect(ctx, cancellation, action).await
 }
 
-mini_vec::size_assert::words_of_async_fn_future!(build_action_impl, (_, _, _), ~53);
+mini_vec::size_assert::words_of_async_fn_future!(build_action_impl, (_, _, _), ~27);
 
-async fn build_action_no_redirect(
-    ctx: &mut DiceComputations<'_>,
-    cancellation: &CancellationContext,
+pub(crate) fn build_action_no_redirect<'a, 'd>(
+    ctx: &'a mut DiceComputations<'d>,
+    cancellation: &'a CancellationContext,
     action: Arc<RegisteredAction>,
-) -> buck2_error::Result<ActionOutputs> {
-    let inputs = action.inputs()?;
+) -> BoxFuture<'a, buck2_error::Result<ActionOutputs>> {
+    async move {
+        let inputs = action.inputs()?;
     let waiting_data = WaitingData::new();
     let executor = ctx
         .get_action_executor(action.execution_config())
@@ -216,7 +217,7 @@ async fn build_action_no_redirect(
         memory_peak: action_execution_data.memory_peak,
         re_platform_name: action_execution_data.extra_data.re_platform_name.clone(),
     };
-    ctx.store_evaluation_data(BuildKeyActivationData {
+    if let Err(e) = ctx.store_evaluation_data(BuildKeyActivationData {
         action_with_extra_data: ActionWithExtraData {
             action: action.dupe(),
             extra_data: action_execution_data.extra_data,
@@ -228,11 +229,16 @@ async fn build_action_no_redirect(
         },
         spans,
         waiting_data: action_execution_data.waiting_data,
-    })?;
+    }) {
+        // When an action is rewound and re-executed, DICE has already received activation data for this key earlier.
+        tracing::debug!("store_evaluation_data returned: {e:?}");
+    }
 
-    ctx.action_executed(execution_metrics)?;
+    let _ = ctx.action_executed(execution_metrics);
 
-    action_execution_data.action_result
+        action_execution_data.action_result
+    }
+    .boxed()
 }
 
 /// Collect all materializable artifact paths from an `ArtifactGroup` list,
@@ -308,9 +314,115 @@ async fn build_action_inner(
         }
         None => buck2_data::ExpectedEligibleForDedupe::UnknownEligibility,
     };
-    let (execute_result, command_reports) = executor
-        .execute(waiting_data, ensured_inputs, action, cancellation)
-        .await;
+    let mut current_ensured_inputs = ensured_inputs;
+    let mut current_waiting_data = waiting_data;
+    let mut all_command_reports = Vec::new();
+    let mut attempt: usize = 0;
+
+    let execute_result = loop {
+        let (execute_result, command_reports) = executor
+            .execute(
+                current_waiting_data,
+                current_ensured_inputs.clone(),
+                action,
+                cancellation,
+            )
+            .await;
+
+        all_command_reports.extend(command_reports);
+
+        if let Err(ref e) = execute_result {
+            if e.is_lost_input() && attempt < crate::actions::rewind::MAX_ACTION_REWIND_ATTEMPTS {
+                if let Some(coordinator) = ctx.get_action_rewind_coordinator() {
+                    if coordinator.can_retry(
+                        action.key(),
+                        crate::actions::rewind::MAX_ACTION_REWIND_ATTEMPTS,
+                    ) {
+                        let lost = e.as_lost_input();
+                        let target_digest = lost.as_ref().and_then(|l| l.digest.as_deref());
+                        let upstream_actions = coordinator
+                            .find_producing_actions(&current_ensured_inputs, target_digest);
+
+                        if !upstream_actions.is_empty() {
+                            tracing::info!(
+                                "Action {} encountered lost inputs, rewinding {} upstream action(s)...",
+                                action.key(),
+                                upstream_actions.len()
+                            );
+                            coordinator.record_retry(action.key());
+
+                            if attempt > 0
+                                && coordinator.is_rewound_by_other(action.key(), &upstream_actions)
+                            {
+                                coordinator.invalidate_rewound_outputs(&upstream_actions);
+                            }
+
+                            let rewind_res = coordinator
+                                .rewind_and_reexecute_actions_for_downstream(
+                                    ctx,
+                                    cancellation,
+                                    action.key(),
+                                    &upstream_actions,
+                                )
+                                .await;
+
+                            match rewind_res {
+                                Ok(()) => {
+                                    let artifact_fs = match ctx.get_artifact_fs().await {
+                                        Ok(fs) => fs,
+                                        Err(e) => break Err(ExecuteError::Error { error: e }),
+                                    };
+                                    let digest_config = ctx.global_data().get_digest_config();
+
+                                    let mut updated_inputs =
+                                        BuckIndexMap::with_capacity(current_ensured_inputs.len());
+                                    let mut update_failed = false;
+                                    for (group, group_values) in &current_ensured_inputs {
+                                        match group_values.with_rewound_values(
+                                            &coordinator,
+                                            &artifact_fs,
+                                            digest_config,
+                                        ) {
+                                            Ok(new_val) => {
+                                                updated_inputs.insert(group.clone(), new_val);
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    "Failed to update rewound values: {:#}",
+                                                    err
+                                                );
+                                                update_failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if !update_failed {
+                                        current_ensured_inputs = updated_inputs;
+                                        current_waiting_data = WaitingData::new();
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                }
+                                Err(rewind_err) => {
+                                    tracing::warn!(
+                                        "Action rewinding failed for action {}: {:#}",
+                                        action.key(),
+                                        rewind_err
+                                    );
+                                    break Err(ExecuteError::Error { error: rewind_err });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        break execute_result;
+    };
+
+    let command_reports = all_command_reports;
 
     let allow_omit_details = execute_result.is_ok();
 
@@ -772,16 +884,23 @@ impl ActionCalculation {
 
     pub fn build_action<'a, 'd>(
         ctx: &'a mut DiceComputations<'d>,
-        action_key: &ActionKey,
-    ) -> impl Future<Output = buck2_error::Result<&'d ActionOutputs>> + use<'a, 'd> {
-        ctx.compute(BuildKey::ref_cast(action_key))
-            .map(|v| v?.as_ref().duped_err())
+        action_key: &'a ActionKey,
+    ) -> impl Future<Output = buck2_error::Result<ActionOutputs>> + use<'a, 'd> {
+        async move {
+            if let Some(coordinator) = ctx.get_action_rewind_coordinator() {
+                if let Some(outputs) = coordinator.get_rewound_outputs(action_key) {
+                    return Ok((*outputs).dupe());
+                }
+            }
+            let res = ctx.compute(BuildKey::ref_cast(action_key)).await?;
+            res.as_ref().map(|o| o.dupe()).duped_err()
+        }
     }
 
     pub fn build_artifact<'a, 'd>(
         ctx: &'a mut DiceComputations<'d>,
-        artifact: &BuildArtifact,
-    ) -> impl Future<Output = buck2_error::Result<&'d ActionOutputs>> + use<'a, 'd> {
+        artifact: &'a BuildArtifact,
+    ) -> impl Future<Output = buck2_error::Result<ActionOutputs>> + use<'a, 'd> {
         Self::build_action(ctx, artifact.key())
     }
 }

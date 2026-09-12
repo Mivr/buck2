@@ -42,6 +42,11 @@ use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::knobs::ExecutorGlobalKnobs;
 use buck2_execute::materialize::materializer::Materializer;
 use buck2_execute::re::action_identity::ReActionIdentity;
+use buck2_execute::execute::lost_input::is_lost_input_code_and_message;
+use buck2_execute::execute::lost_input::is_lost_input_error;
+use buck2_execute::execute::lost_input::parse_digest_from_error_message;
+use buck2_execute::execute::lost_input::to_lost_input_error;
+use buck2_execute::execute::lost_input::LostInputError;
 use buck2_execute::re::client::CancellationReason;
 use buck2_execute::re::client::ExecuteResponseOrCancelled;
 use buck2_execute::re::error::RemoteExecutionError;
@@ -138,6 +143,14 @@ impl ReExecutor {
             Ok(()) => {}
             Err(e) => {
                 let e: buck2_error::Error = e;
+                if is_lost_input_error(&e) {
+                    let lost_err = to_lost_input_error(&e);
+                    return ControlFlow::Break(manager.error_classified(
+                        "remote_upload_lost_input",
+                        lost_err,
+                        CommandExecutionErrorType::LostInput,
+                    ));
+                }
                 let is_storage_resource_exhausted = e
                     .find_typed_context::<RemoteExecutionError>()
                     .is_some_and(|re_client_error| {
@@ -188,7 +201,7 @@ impl ReExecutor {
             re_gang_workers,
             identity,
             &mut manager,
-            self.skip_cache_read,
+            self.skip_cache_read || request.skip_cache_read,
             self.skip_cache_write,
             self.re_max_queue_time,
             self.re_resource_units,
@@ -269,6 +282,14 @@ impl ReExecutor {
                             CommandExecutionMetadata::empty(TimeSpan::empty_now()),
                         ));
                     }
+                    if is_lost_input_error(&e) {
+                        let lost_err = to_lost_input_error(&e);
+                        return ControlFlow::Break(manager.error_classified(
+                            "remote_call_lost_input",
+                            lost_err,
+                            CommandExecutionErrorType::LostInput,
+                        ));
+                    }
                     return ControlFlow::Break(manager.error("remote_call_error", e));
                 }
             };
@@ -311,6 +332,20 @@ impl ReExecutor {
                     CommandStdStreams::Remote(response.std_streams(&self.re_client, digest_config)),
                     CommandExecutionMetadata::from_re_timing(response.timing(), now.end_now()),
                     additional_message,
+                )
+            } else if is_lost_input_code_and_message(
+                response.execute_response.status.code,
+                &response.execute_response.status.message,
+            ) {
+                let digest = parse_digest_from_error_message(&response.execute_response.status.message);
+                let lost_err = buck2_error::Error::from(LostInputError {
+                    message: response.execute_response.status.message.clone(),
+                    digest,
+                });
+                manager.error_classified(
+                    "remote_exec_lost_input",
+                    lost_err,
+                    CommandExecutionErrorType::LostInput,
                 )
             } else {
                 let error_type = if is_storage_resource_exhausted(&response.execute_response.status)

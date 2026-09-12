@@ -39,6 +39,41 @@ pub enum ExecuteError {
     },
 }
 
+impl ExecuteError {
+    pub fn is_lost_input(&self) -> bool {
+        match self {
+            Self::Error { error } => buck2_execute::execute::lost_input::is_lost_input_error(error),
+            Self::CommandExecutionError {
+                error: Some(error), ..
+            } => buck2_execute::execute::lost_input::is_lost_input_error(error),
+            _ => false,
+        }
+    }
+
+    pub fn as_lost_input(&self) -> Option<buck2_execute::execute::lost_input::LostInputError> {
+        let err = match self {
+            Self::Error { error } => Some(error),
+            Self::CommandExecutionError {
+                error: Some(error), ..
+            } => Some(error),
+            _ => None,
+        }?;
+        if let Some(lost) =
+            err.find_typed_context::<buck2_execute::execute::lost_input::LostInputError>()
+        {
+            return Some((*lost).clone());
+        }
+        if buck2_execute::execute::lost_input::is_lost_input_error(err) {
+            let digest = buck2_execute::execute::lost_input::extract_lost_input_digest(err);
+            return Some(buck2_execute::execute::lost_input::LostInputError {
+                message: format!("{:#}", err),
+                digest,
+            });
+        }
+        None
+    }
+}
+
 impl From<buck2_error::Error> for ExecuteError {
     fn from(error: buck2_error::Error) -> Self {
         Self::Error { error }

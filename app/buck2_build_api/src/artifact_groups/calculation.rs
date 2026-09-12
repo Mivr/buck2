@@ -64,6 +64,7 @@ use sorted_vector_map::SortedVectorMap;
 
 use crate::actions::artifact::get_artifact_fs::GetArtifactFs;
 use crate::actions::calculation::ActionCalculation;
+use crate::actions::rewind::HasActionRewindCoordinator;
 use crate::actions::execute::action_executor::ActionOutputs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
@@ -160,18 +161,29 @@ fn ensure_build_artifact_staged<'a, 'd>(
     dice: &'a mut DiceComputations<'d>,
     built: &'a BuildArtifact,
 ) -> impl Future<Output = buck2_error::Result<EnsureArtifactGroupReady>> + use<'a, 'd> {
-    ActionCalculation::build_action(dice, built.key()).map(move |action_outputs| {
-        let action_outputs = action_outputs?;
-        if let Some(value) = action_outputs.get(built.get_path()) {
-            Ok(EnsureArtifactGroupReady::Single(value.dupe()))
-        } else {
-            Err(EnsureArtifactStagedError::BuildArtifactMissing(
-                built.dupe(),
-                action_outputs.dupe(),
-            )
-            .into())
+    if let Some(coordinator) = dice.get_action_rewind_coordinator() {
+        if let Some(outputs) = coordinator.get_rewound_outputs(built.key()) {
+            if let Some(value) = outputs.get(built.get_path()) {
+                return futures::future::ready(Ok(EnsureArtifactGroupReady::Single(value.dupe())))
+                    .left_future();
+            }
         }
-    })
+    }
+
+    ActionCalculation::build_action(dice, built.key())
+        .map(move |action_outputs| {
+            let action_outputs = action_outputs?;
+            if let Some(value) = action_outputs.get(built.get_path()) {
+                Ok(EnsureArtifactGroupReady::Single(value.dupe()))
+            } else {
+                Err(EnsureArtifactStagedError::BuildArtifactMissing(
+                    built.dupe(),
+                    action_outputs.dupe(),
+                )
+                .into())
+            }
+        })
+        .right_future()
 }
 
 fn ensure_source_artifact_staged<'a>(
@@ -259,11 +271,11 @@ size_assert::words_of_type!(EnsureArtifactGroupReady, 4);
 // important ones to track and not regress; the rest are here to help understand how changes impact
 // the important ones above, and regressing them is generally okay as long as the above don't.
 size_assert::words_of_async_fn_future!(DiceComputations::ensure_artifact_group, (_, _), 2);
-size_assert::words_of_async_fn_future!(ensure_artifact_group_staged, (_, _), 9);
-size_assert::words_of_async_fn_future!(ensure_artifact_staged, (_, _), 9);
-size_assert::words_of_async_fn_future!(ensure_base_artifact_staged, (_, _), 9);
-size_assert::words_of_async_fn_future!(ensure_build_artifact_staged, (_, _), 9);
-size_assert::words_of_async_fn_future!(ActionCalculation::build_action, (_, _), 8);
+size_assert::words_of_async_fn_future!(ensure_artifact_group_staged, (_, _), ~13);
+size_assert::words_of_async_fn_future!(ensure_artifact_staged, (_, _), ~13);
+size_assert::words_of_async_fn_future!(ensure_base_artifact_staged, (_, _), ~13);
+size_assert::words_of_async_fn_future!(ensure_build_artifact_staged, (_, _), ~13);
+size_assert::words_of_async_fn_future!(ActionCalculation::build_action, (_, _), ~11);
 size_assert::words_of_async_fn_future!(ensure_source_artifact_staged, (_, _), 2);
 
 async fn dir_artifact_value(

@@ -1129,18 +1129,27 @@ impl RunAction {
             prepared_run_action.worker.as_ref().map(|w| &w.input_paths),
         )?;
 
+        let is_rewinding = ctx.is_action_rewinding();
+
         // First, check in the local dep file cache if an identical action can be found there.
         // Do this before checking the action cache as we can avoid a potentially large download.
         // Once the action cache lookup misses, we will do the full dep file cache look up.
-        let (outputs, should_fully_check_dep_file_cache) = dep_file_bundle
-            .check_local_dep_file_cache_for_identical_action(ctx, self.outputs.as_slice())
-            .await?;
+        let (outputs, should_fully_check_dep_file_cache) = if is_rewinding {
+            (None, false)
+        } else {
+            dep_file_bundle
+                .check_local_dep_file_cache_for_identical_action(ctx, self.outputs.as_slice())
+                .await?
+        };
         if let Some((outputs, metadata)) = outputs {
             return Ok(ExecuteResult::LocalDepFileHit(outputs, metadata));
         }
 
-        let req =
+        let mut req =
             self.command_execution_request(ctx, prepared_run_action, host_sharing_requirements)?;
+        if is_rewinding {
+            req = req.with_skip_cache_read(true);
+        }
 
         // Prepare the action, check the action cache, fully check the local dep file cache if needed, then execute the command
         let prepared_action = ctx.prepare_action(&req, true)?;
@@ -1163,8 +1172,9 @@ impl RunAction {
                     }
                 }
 
-                let supports_remote_dep_files =
-                    self.inner.allow_dep_file_cache_upload && dep_file_bundle.has_dep_files();
+                let supports_remote_dep_files = !is_rewinding
+                    && self.inner.allow_dep_file_cache_upload
+                    && dep_file_bundle.has_dep_files();
 
                 // Enable remote dep file cache lookup for actions that have remote depfile uploads enabled.
                 if supports_remote_dep_files {

@@ -38,9 +38,10 @@ use crate::execute::request::ResolvedCommandExecutionOutput;
 use crate::output_size::OutputSize;
 use crate::re::remote_action_result::ReMetadataTiming;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandExecutionErrorType {
     StorageResourceExhausted,
+    LostInput,
     Other,
 }
 
