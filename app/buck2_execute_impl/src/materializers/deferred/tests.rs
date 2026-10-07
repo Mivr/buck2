@@ -515,6 +515,7 @@ mod state_machine {
                 daemon_dispatcher,
                 CleanStaleConfig::default(),
                 None,
+                Arc::new(crate::materializers::deferred::in_flight::InFlightOutputSet::new()),
             ),
             command_sender,
             command_receiver,

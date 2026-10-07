@@ -245,6 +245,18 @@ pub trait Materializer: Allocative + Send + Sync + 'static {
     /// methods for this file and indicate that no materialization is necessary.
     async fn invalidate_many(&self, paths: Vec<ProjectRelativePathBuf>) -> buck2_error::Result<()>;
 
+    /// Protect `paths` from clean-stale until [`Self::end_in_flight_outputs`].
+    ///
+    /// Local execution invalidates declared outputs before the action writes
+    /// them. Clean-stale deletes untracked buck-out paths, so without this the
+    /// directory the action is writing is eligible for `remove_all` for the
+    /// whole run. The default does nothing; materializers that do not run
+    /// clean-stale can keep it.
+    fn begin_in_flight_outputs(&self, _paths: &[ProjectRelativePathBuf]) {}
+
+    /// Drop a protection acquired by [`Self::begin_in_flight_outputs`].
+    fn end_in_flight_outputs(&self, _paths: &[ProjectRelativePathBuf]) {}
+
     /// Materialize artifacts paths. Returns a Stream with each element corresponding to one of the
     /// input paths, in the order that they were passed. This method provides access to
     /// individual results, but code that doesn't care about why an individual materialization

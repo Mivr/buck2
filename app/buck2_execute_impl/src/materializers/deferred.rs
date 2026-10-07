@@ -9,6 +9,7 @@
  */
 
 pub mod clean_stale;
+mod in_flight;
 mod data_tree;
 mod eager_materialization;
 mod extension;
@@ -143,6 +144,11 @@ pub struct DeferredMaterializerAccessor<T: IoHandler + 'static> {
     materializer_state_info: buck2_data::MaterializerStateInfo,
 
     stats: Arc<DeferredMaterializerStats>,
+
+    /// Outputs of local actions that are executing or hashing. Shared with the
+    /// command thread so clean-stale can refuse to delete them.
+    #[allocative(skip)]
+    inflight: Arc<in_flight::InFlightOutputSet>,
 }
 
 pub type DeferredMaterializer = DeferredMaterializerAccessor<DefaultIoHandler>;
@@ -566,6 +572,14 @@ impl<T: IoHandler + Allocative> Materializer for DeferredMaterializerAccessor<T>
         invalidate_fut.await
     }
 
+    fn begin_in_flight_outputs(&self, paths: &[ProjectRelativePathBuf]) {
+        self.inflight.begin(paths);
+    }
+
+    fn end_in_flight_outputs(&self, paths: &[ProjectRelativePathBuf]) {
+        self.inflight.end(paths);
+    }
+
     async fn materialize_many(
         &self,
         artifact_paths: Vec<ProjectRelativePathBuf>,
@@ -802,12 +816,14 @@ impl<T: IoHandler + Allocative> DeferredMaterializerAccessor<T> {
         let rematerialization_ttl = configs.ttl_refresh.rematerialization_ttl();
 
         let tree = ArtifactTree::initialize(sqlite_state);
+        let inflight = Arc::new(in_flight::InFlightOutputSet::new());
 
         let command_processor = {
             let command_sender = command_sender.dupe();
             let rt = Handle::current();
             let stats = stats.dupe();
             let io = io.dupe();
+            let inflight = inflight.dupe();
             move |cancellations| {
                 DeferredMaterializerCommandProcessor::new(
                     io,
@@ -823,6 +839,7 @@ impl<T: IoHandler + Allocative> DeferredMaterializerAccessor<T> {
                     daemon_dispatcher,
                     configs.clean_stale_config.clone(),
                     rematerialization_ttl,
+                    inflight,
                 )
             }
         };
@@ -854,6 +871,7 @@ impl<T: IoHandler + Allocative> DeferredMaterializerAccessor<T> {
             io,
             materializer_state_info,
             stats,
+            inflight,
         })
     }
 }

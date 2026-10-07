@@ -136,6 +136,9 @@ pub(super) struct DeferredMaterializerCommandProcessor<T: 'static> {
     /// Minimum remaining CAS TTL required before local contents may be discarded.
     /// `None` when periodic TTL refresh cannot preserve a remotely-backed artifact.
     pub(super) rematerialization_ttl: Option<SignedDuration>,
+    /// Local-action outputs that clean-stale must not delete. The accessor and
+    /// this processor share one set.
+    pub(super) inflight: Arc<crate::materializers::deferred::in_flight::InFlightOutputSet>,
 }
 
 /// Message taken by the `DeferredMaterializer`'s command loop.
@@ -176,6 +179,15 @@ pub(super) enum MaterializerCommand<T: 'static> {
         EventDispatcher,
         Option<SpanId>,
     ),
+
+    /// Clean-stale holds the in-flight lock and asks whether `path` is already
+    /// a tracked artifact (or sits under / above one). `true` means do not
+    /// delete. The reply is a std channel so the blocking IO thread can wait
+    /// without the command thread taking the in-flight lock.
+    PathIsTracked {
+        path: ProjectRelativePathBuf,
+        reply: std::sync::mpsc::SyncSender<bool>,
+    },
 
     /// Takes a list of artifact paths, and materializes all artifacts in the
     /// list that have been declared but not yet been materialized. When the
@@ -255,6 +267,9 @@ impl<T> std::fmt::Debug for MaterializerCommand<T> {
             }
             MaterializerCommand::InvalidateFilePaths(paths, ..) => {
                 write!(f, "InvalidateFilePaths({paths:?})")
+            }
+            MaterializerCommand::PathIsTracked { path, reply: _ } => {
+                write!(f, "PathIsTracked({path:?})")
             }
             MaterializerCommand::Ensure(paths, purpose, _, _, _) => {
                 write!(f, "Ensure({paths:?}, {purpose:?}, _)",)
@@ -424,6 +439,7 @@ impl<T: IoHandler> DeferredMaterializerCommandProcessor<T> {
         daemon_dispatcher: EventDispatcher,
         clean_stale_config: CleanStaleConfig,
         rematerialization_ttl: Option<SignedDuration>,
+        inflight: Arc<crate::materializers::deferred::in_flight::InFlightOutputSet>,
     ) -> Self {
         let subscriptions = MaterializerSubscriptions::new();
         let ttl_refresh_history = Vec::new();
@@ -451,6 +467,7 @@ impl<T: IoHandler> DeferredMaterializerCommandProcessor<T> {
             root_abs_path,
             clean_stale_config,
             rematerialization_ttl,
+            inflight,
         }
     }
 
@@ -836,6 +853,13 @@ impl<T: IoHandler> DeferredMaterializerCommandProcessor<T> {
                         )
                         .ok();
                 })
+            }
+            MaterializerCommand::PathIsTracked { path, reply } => {
+                let covered = crate::materializers::deferred::clean_stale::path_covered_by_tracked_artifact(
+                    &self.tree,
+                    &path,
+                );
+                reply.send(covered).ok();
             }
             // Entry point for `ensure_materialized` calls
             MaterializerCommand::Ensure(

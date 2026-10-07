@@ -10,6 +10,8 @@
 
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -51,6 +53,10 @@ use tokio::sync::oneshot::Sender;
 
 use crate::materializers::deferred::ArtifactMaterializationStage;
 use crate::materializers::deferred::DeferredMaterializerCommandProcessor;
+use crate::materializers::deferred::MaterializerSender;
+use crate::materializers::deferred::command_processor::MaterializerCommand;
+use crate::materializers::deferred::in_flight::InFlightOutputSet;
+use crate::materializers::deferred::in_flight::InFlightRelation;
 use crate::materializers::deferred::DeferredMaterializerStats;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::ArtifactMaterializationData;
@@ -256,6 +262,8 @@ impl CleanStaleArtifactsCommand {
                         "Disabling adaptive active-artifact unmaterialization because no TTL refresh interval is available"
                     );
                 }
+                let inflight = processor.inflight.dupe();
+                let command_sender = processor.command_sender.dupe();
                 self.scan_and_create_clean_fut(
                     &mut processor.tree,
                     sqlite_db,
@@ -265,6 +273,8 @@ impl CleanStaleArtifactsCommand {
                     liveliness_observer.clone(),
                     processor.rematerialization_ttl,
                     cleaning_version,
+                    inflight,
+                    command_sender,
                 )
             }
         } else {
@@ -282,6 +292,8 @@ impl CleanStaleArtifactsCommand {
         liveliness_observer: Arc<dyn LivelinessObserverSync>,
         rematerialization_ttl: Option<SignedDuration>,
         cleaning_version: Version,
+        inflight: Arc<InFlightOutputSet>,
+        command_sender: Arc<MaterializerSender<T>>,
     ) -> buck2_error::Result<PendingCleanResult> {
         let start_time = Instant::now();
 
@@ -356,6 +368,7 @@ impl CleanStaleArtifactsCommand {
                     found_paths: &mut found_paths,
                     skipped_unreadable_count: &mut skipped_unreadable_count,
                     liveliness_observer: liveliness_observer.clone(),
+                    inflight: &inflight,
                 }
                 .visit_recursively(dir_path.clone(), dir_subtree);
                 if let ScanDirectoryOutcome::Failed(error) = outcome {
@@ -458,6 +471,8 @@ impl CleanStaleArtifactsCommand {
                 rematerialization_ttl,
                 cleaning_version,
                 scan_error,
+                inflight,
+                command_sender,
             )?))
         }
     }
@@ -515,6 +530,8 @@ fn create_clean_fut<T: IoHandler>(
     rematerialization_ttl: Option<SignedDuration>,
     cleaning_version: Version,
     scan_error: Option<buck2_error::Error>,
+    inflight: Arc<InFlightOutputSet>,
+    command_sender: Arc<MaterializerSender<T>>,
 ) -> buck2_error::Result<BoxFuture<'static, buck2_error::Result<CleanResult>>> {
     let io = io.dupe();
 
@@ -525,7 +542,7 @@ fn create_clean_fut<T: IoHandler>(
                 path,
                 state: TrackedState::Stale,
                 ..
-            } => Some(path.clone()),
+            } if inflight.relation(path) == InFlightRelation::None => Some(path.clone()),
             _ => None,
         })
         .collect();
@@ -592,17 +609,28 @@ fn create_clean_fut<T: IoHandler>(
             .map(|(path, size)| (path, size, true)),
     );
 
+    let tracked_cover = track_cover_probe(command_sender);
     let mut clean_futs = Vec::with_capacity(paths_to_clean.len());
     for (path, size, unmaterialized) in paths_to_clean {
         let wait_for_existing_futs = wait_for_existing_futs.clone();
         let io = io.dupe();
         let liveliness_observer = liveliness_observer.dupe();
+        let inflight = inflight.dupe();
+        let tracked_cover = tracked_cover.dupe();
         let path_to_clean = path.clone();
         let clean_fut = async move {
             match wait_for_existing_futs.await {
                 Ok(()) => {
-                    clean_artifact(path_to_clean, size, cancellations, &io, liveliness_observer)
-                        .await
+                    clean_artifact(
+                        path_to_clean,
+                        size,
+                        cancellations,
+                        &io,
+                        liveliness_observer,
+                        inflight,
+                        tracked_cover,
+                    )
+                    .await
                 }
                 Err(error) => CleanPathOutcome::Failed(error),
             }
@@ -653,7 +681,7 @@ fn create_clean_fut<T: IoHandler>(
                     }
                 }
                 CleanPathOutcome::SkippedPermissionDenied => stats.skipped_unreadable_count += 1,
-                CleanPathOutcome::Interrupted => {}
+                CleanPathOutcome::Interrupted | CleanPathOutcome::SkippedInFlight => {}
                 CleanPathOutcome::Failed(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -685,8 +713,34 @@ enum CleanPathOutcome {
     Cleaned(u64),
     Interrupted,
     SkippedPermissionDenied,
+    /// The path is an in-flight output, or the materializer started tracking it
+    /// after the scan. Left on disk.
+    SkippedInFlight,
     Failed(buck2_error::Error),
 }
+
+/// Blocking probe used by the IO thread. `true` means the tree covers `path`
+/// and the delete must be skipped. A disconnected command thread fails safe
+/// (do not delete).
+fn track_cover_probe<T: IoHandler>(
+    command_sender: Arc<MaterializerSender<T>>,
+) -> TrackedCoverProbe {
+    Arc::new(move |path: &ProjectRelativePath| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if command_sender
+            .send(MaterializerCommand::PathIsTracked {
+                path: path.to_owned(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return true;
+        }
+        rx.recv().unwrap_or(true)
+    })
+}
+
+type TrackedCoverProbe = Arc<dyn Fn(&ProjectRelativePath) -> bool + Send + Sync>;
 
 async fn clean_artifact<T: IoHandler>(
     path: ProjectRelativePathBuf,
@@ -694,19 +748,33 @@ async fn clean_artifact<T: IoHandler>(
     cancellations: &'static CancellationContext,
     io: &Arc<T>,
     liveliness_observer: Arc<dyn LivelinessObserverSync>,
+    inflight: Arc<InFlightOutputSet>,
+    tracked_cover: TrackedCoverProbe,
 ) -> CleanPathOutcome {
     let path_for_error = path.clone();
+    // `true` until `execute` reports a skip. IO handlers that do not run
+    // `execute` (unit-test stubs) keep the previous "cleaned" accounting.
+    let deleted = Arc::new(AtomicBool::new(true));
     match io
         .clean_invalidated_path(
             CleanInvalidatedPathRequest {
                 path,
                 liveliness_observer: liveliness_observer.dupe(),
+                inflight,
+                tracked_cover,
+                deleted: deleted.dupe(),
             },
             cancellations,
         )
         .await
     {
-        Ok(()) => CleanPathOutcome::Cleaned(size),
+        Ok(()) => {
+            if deleted.load(Ordering::Relaxed) {
+                CleanPathOutcome::Cleaned(size)
+            } else {
+                CleanPathOutcome::SkippedInFlight
+            }
+        }
         Err(e) => {
             if e.has_tag(ErrorTag::CleanInterrupt) {
                 CleanPathOutcome::Interrupted
@@ -730,6 +798,11 @@ async fn clean_artifact<T: IoHandler>(
 pub struct CleanInvalidatedPathRequest {
     path: ProjectRelativePathBuf,
     pub(crate) liveliness_observer: Arc<dyn LivelinessObserverSync>,
+    inflight: Arc<InFlightOutputSet>,
+    tracked_cover: TrackedCoverProbe,
+    /// Set to false when the path is left on disk because it is in flight or
+    /// the materializer tree covers it.
+    deleted: Arc<AtomicBool>,
 }
 
 impl IoRequest for CleanInvalidatedPathRequest {
@@ -737,8 +810,33 @@ impl IoRequest for CleanInvalidatedPathRequest {
         if !self.liveliness_observer.is_alive_sync() {
             return Err(buck2_error!(ErrorTag::CleanInterrupt, "Interrupt"));
         }
-        cleanup_path(project_fs, &self.path)?;
+        let path = self.path.clone();
+        let inflight = self.inflight.dupe();
+        let tracked_cover = self.tracked_cover.dupe();
+        let deleted_flag = self.deleted.dupe();
+        let deleted = inflight.clean_untracked_path(
+            &path,
+            || tracked_cover(&path),
+            || cleanup_path(project_fs, &path),
+        )?;
+        deleted_flag.store(deleted, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// True when `path` is a tracked artifact, lies inside one, or is an ancestor
+/// of one. Deleting it would remove materializer state that is still live.
+pub(super) fn path_covered_by_tracked_artifact(
+    tree: &ArtifactTree,
+    path: &ProjectRelativePath,
+) -> bool {
+    let mut prefix = path.iter();
+    if tree.prefix_get(&mut prefix).is_some() {
+        return true;
+    }
+    match tree.get_subtree(&mut path.iter()) {
+        Ok(Some(children)) => !children.is_empty(),
+        _ => false,
     }
 }
 
@@ -913,6 +1011,7 @@ struct StaleFinder<'a, T: IoHandler> {
     found_paths: &'a mut Vec<FoundPath>,
     skipped_unreadable_count: &'a mut u64,
     liveliness_observer: Arc<dyn LivelinessObserverSync>,
+    inflight: &'a InFlightOutputSet,
 }
 
 enum ScanDirectoryOutcome {
@@ -1042,6 +1141,27 @@ impl<T: IoHandler> StaleFinder<'_, T> {
             let subtree = match subtree.get(file_name) {
                 Some(subtree) => subtree,
                 None => {
+                    match self.inflight.relation(&path) {
+                        InFlightRelation::Protected => {
+                            tracing::trace!(path = %path, "skipping in-flight output");
+                            continue;
+                        }
+                        InFlightRelation::Ancestor if file_type.is_dir() => {
+                            // Do not remove_all the ancestor. Walk it so sibling
+                            // garbage can still be cleaned. Children are untracked
+                            // from the materializer's point of view.
+                            tracing::trace!(path = %path, "descending to in-flight output");
+                            if let Err(error) = self.visit_untracked_children(&path) {
+                                return Err(error);
+                            }
+                            continue;
+                        }
+                        InFlightRelation::Ancestor => {
+                            tracing::trace!(path = %path, "skipping ancestor of in-flight output");
+                            continue;
+                        }
+                        InFlightRelation::None => {}
+                    }
                     // This path is not tracked by the materializer, we can delete it.
                     tracing::trace!(path = %path, file_type = ?file_type, "marking as untracked");
                     self.found_paths.push(FoundPath::Untracked(
@@ -1133,6 +1253,62 @@ impl<T: IoHandler> StaleFinder<'_, T> {
             }
         }
 
+        Ok(())
+    }
+
+    /// `path` is an untracked directory that contains an in-flight output.
+    /// Classify its children. Do not mark `path` itself for deletion.
+    fn visit_untracked_children(&mut self, path: &ProjectRelativePath) -> buck2_error::Result<()> {
+        let abs_path = self.io.fs().resolve(path);
+        let read_dir = match self.io.read_dir(&abs_path) {
+            Ok(read_dir) => read_dir,
+            Err(e) if e.has_tag(ErrorTag::IoPermissionDenied) => {
+                tracing::warn!("Skipping unreadable directory in clean --stale scan: {e:#}");
+                *self.skipped_unreadable_count += 1;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+
+        for child in read_dir {
+            let child = match child {
+                Ok(child) => child,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    tracing::warn!("Skipping unreadable entry in clean --stale scan: {e:#}");
+                    *self.skipped_unreadable_count += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let file_name = child.file_name();
+            let Some(file_name) = file_name.to_str().and_then(|f| FileName::new(f).ok()) else {
+                continue;
+            };
+            let child_path = path.join(file_name);
+            let file_type = match child.file_type() {
+                Ok(file_type) => FileType::from(file_type),
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    tracing::warn!("Skipping unstatable entry in clean --stale scan: {e:#}");
+                    *self.skipped_unreadable_count += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match self.inflight.relation(&child_path) {
+                InFlightRelation::Protected => continue,
+                InFlightRelation::Ancestor if file_type.is_dir() => {
+                    self.visit_untracked_children(&child_path)?;
+                }
+                InFlightRelation::Ancestor => continue,
+                InFlightRelation::None => {
+                    self.found_paths.push(FoundPath::Untracked(
+                        child_path,
+                        file_type,
+                        get_size(&child.path(), self.skipped_unreadable_count)?,
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }

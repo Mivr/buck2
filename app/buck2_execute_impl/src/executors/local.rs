@@ -293,12 +293,12 @@ impl LocalExecutor {
         ),
         CommandExecutionResult,
     > {
-        if let Err(e) = executor_stage_async(
+        let output_paths = match executor_stage_async(
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalPrepareOutputDirs {}.into()),
             },
             async {
-                tokio::try_join!(
+                let (output_paths, _) = tokio::try_join!(
                     create_output_dirs(
                         &self.artifact_fs,
                         request,
@@ -310,14 +310,19 @@ impl LocalExecutor {
                 )
                 .buck_error_context("Error creating output directories")?;
 
-                buck2_error::Ok(())
+                buck2_error::Ok(output_paths)
             },
         )
         .boxed()
         .await
         {
-            return Err(manager.error("prepare_output_dirs_failed", e));
+            Ok(output_paths) => output_paths,
+            Err(e) => return Err(manager.error("prepare_output_dirs_failed", e)),
         };
+        // Held until this attempt returns, including output hashing. Drop releases
+        // the protection. Clean-stale will not delete these paths in between.
+        let _inflight_outputs =
+            InFlightOutputGuard::begin(self.materializer.dupe(), output_paths);
 
         let (time_span, start_time, res) = executor_stage_async(
             {
@@ -1630,7 +1635,7 @@ pub async fn create_output_dirs(
     materializer: &dyn Materializer,
     blocking_executor: &dyn BlockingExecutor,
     cancellations: &CancellationContext,
-) -> buck2_error::Result<()> {
+) -> buck2_error::Result<Vec<ProjectRelativePathBuf>> {
     let outputs: Vec<_> = request
         .outputs()
         .map(|output| {
@@ -1647,6 +1652,7 @@ pub async fn create_output_dirs(
     // now. However, nothing should reference those stale outputs, so while this does not
     // do a good job of cleaning up garbage, it prevents using invalid artifacts.
     let output_paths = outputs.map(|output| output.path.to_owned());
+    let protected_paths = output_paths.clone();
     materializer.invalidate_many(output_paths.clone()).await?;
 
     if request.outputs_cleanup {
@@ -1669,7 +1675,29 @@ pub async fn create_output_dirs(
         }
     }
 
-    Ok(())
+    Ok(protected_paths)
+}
+
+/// Releases clean-stale protection for one local attempt when dropped.
+struct InFlightOutputGuard {
+    materializer: Arc<dyn Materializer>,
+    paths: Vec<ProjectRelativePathBuf>,
+}
+
+impl InFlightOutputGuard {
+    fn begin(materializer: Arc<dyn Materializer>, paths: Vec<ProjectRelativePathBuf>) -> Self {
+        materializer.begin_in_flight_outputs(&paths);
+        Self {
+            materializer,
+            paths,
+        }
+    }
+}
+
+impl Drop for InFlightOutputGuard {
+    fn drop(&mut self) {
+        self.materializer.end_in_flight_outputs(&self.paths);
+    }
 }
 
 pub fn apply_local_execution_environment(
