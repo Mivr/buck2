@@ -20,6 +20,11 @@ use std::collections::HashMap;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use parking_lot::Mutex;
+use parking_lot::MutexGuard;
+
+/// Test-only: times `lock_paths` observed the mutex already held.
+#[cfg(test)]
+static LOCK_CONTENTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How `path` relates to the outputs currently being written by local actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +47,22 @@ impl InFlightOutputSet {
         Self::default()
     }
 
+    fn lock_paths(&self) -> MutexGuard<'_, HashMap<ProjectRelativePathBuf, u32>> {
+        // `try_lock` only changes the uncontended path: the guard is returned
+        // as-is. The contended path records that a caller is about to block,
+        // which the race test waits on. Production builds lock directly.
+        #[cfg(test)]
+        {
+            if let Some(guard) = self.paths.try_lock() {
+                return guard;
+            }
+            LOCK_CONTENTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.paths.lock()
+    }
+
     pub(crate) fn begin(&self, paths: &[ProjectRelativePathBuf]) {
-        let mut guard = self.paths.lock();
+        let mut guard = self.lock_paths();
         for path in paths {
             // `starts_with("")` is true for every path. Never record that.
             if path.iter().next().is_none() {
@@ -54,7 +73,7 @@ impl InFlightOutputSet {
     }
 
     pub(crate) fn end(&self, paths: &[ProjectRelativePathBuf]) {
-        let mut guard = self.paths.lock();
+        let mut guard = self.lock_paths();
         for path in paths {
             let Some(count) = guard.get_mut(path) else {
                 continue;
@@ -67,7 +86,7 @@ impl InFlightOutputSet {
     }
 
     pub(crate) fn relation(&self, path: &ProjectRelativePath) -> InFlightRelation {
-        let guard = self.paths.lock();
+        let guard = self.lock_paths();
         relation_locked(&guard, path)
     }
 
@@ -87,7 +106,7 @@ impl InFlightOutputSet {
         T: FnOnce() -> bool,
         D: FnOnce() -> buck2_error::Result<()>,
     {
-        let guard = self.paths.lock();
+        let guard = self.lock_paths();
         if relation_locked(&guard, path) != InFlightRelation::None {
             return Ok(false);
         }
@@ -228,6 +247,7 @@ mod tests {
         let release = Arc::new(std::sync::Barrier::new(2));
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let begun = Arc::new(AtomicBool::new(false));
+        let contentions_at_start = LOCK_CONTENTIONS.load(Ordering::SeqCst);
 
         let set_delete = set.clone();
         let entered_delete = entered.clone();
@@ -262,7 +282,16 @@ mod tests {
             begun_flag.store(true, Ordering::SeqCst);
         });
 
-        // The delete holds the lock inside `tracked`. begin cannot finish yet.
+        // `begin` has observed the mutex held (`try_lock` failed) and has not
+        // returned. Waiting on the counter removes the scheduling race where
+        // the assertion ran before `begin` was called.
+        let blocked_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while LOCK_CONTENTIONS.load(Ordering::SeqCst) == contentions_at_start {
+            if std::time::Instant::now() > blocked_by {
+                panic!("begin did not block on the in-flight lock within 5s");
+            }
+            std::thread::yield_now();
+        }
         assert!(
             !begun.load(Ordering::SeqCst),
             "begin returned while clean_untracked_path still held the lock"
