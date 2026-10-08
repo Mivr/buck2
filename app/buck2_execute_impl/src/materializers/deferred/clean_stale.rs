@@ -866,9 +866,18 @@ impl<T: IoHandler> ExtensionCommand<T> for CleanScratchExtensionCommand {
         *processor.command_sender.clean_guard.write() = Some(liveliness_guard);
         let io = processor.io.dupe();
         let cancellations = processor.cancellations;
+        let inflight = processor.inflight.dupe();
+        let command_sender = processor.command_sender.dupe();
         let dispatcher = self.dispatcher;
         let fut = async move {
-            let result = scratch_sweep(&io, cancellations, liveliness_observer).await;
+            let result = scratch_sweep(
+                &io,
+                cancellations,
+                liveliness_observer,
+                inflight,
+                command_sender,
+            )
+            .await;
             let result_event: buck2_data::CleanStaleResult = create_result(
                 result.clone(),
                 Some(trace_id),
@@ -887,6 +896,8 @@ async fn scratch_sweep<T: IoHandler>(
     io: &Arc<T>,
     cancellations: &'static CancellationContext,
     liveliness_observer: Arc<dyn LivelinessObserverSync>,
+    inflight: Arc<InFlightOutputSet>,
+    command_sender: Arc<MaterializerSender<T>>,
 ) -> buck2_error::Result<CleanResult> {
     let scan_start = Instant::now();
     let mut stats = CleanStaleStats::default();
@@ -944,8 +955,19 @@ async fn scratch_sweep<T: IoHandler>(
 
     let clean_start = Instant::now();
     let mut kind = CleanStaleResultKind::Finished;
+    let tracked_cover = track_cover_probe(command_sender);
     for (path, size) in found {
-        match clean_artifact(path, size, cancellations, io, liveliness_observer.dupe()).await {
+        match clean_artifact(
+            path,
+            size,
+            cancellations,
+            io,
+            liveliness_observer.dupe(),
+            inflight.dupe(),
+            tracked_cover.dupe(),
+        )
+        .await
+        {
             CleanPathOutcome::Cleaned(size) => {
                 stats.cleaned_artifact_count += 1;
                 stats.cleaned_bytes += size;
@@ -955,6 +977,7 @@ async fn scratch_sweep<T: IoHandler>(
                 kind = CleanStaleResultKind::Interrupted;
                 break;
             }
+            CleanPathOutcome::SkippedInFlight => {}
             CleanPathOutcome::Failed(error) => return Err(error),
         }
     }

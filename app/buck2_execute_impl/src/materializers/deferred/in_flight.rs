@@ -124,10 +124,11 @@ fn relation_locked(
 ) -> InFlightRelation {
     let mut ancestor = false;
     for inflight in paths.keys() {
-        if path.starts_with(inflight.as_ref()) {
+        let inflight_path: &ProjectRelativePath = inflight.as_ref();
+        if path.starts_with(inflight_path) {
             return InFlightRelation::Protected;
         }
-        if inflight.as_ref() != path && inflight.starts_with(path) {
+        if inflight_path != path && inflight.starts_with(path) {
             ancestor = true;
         }
     }

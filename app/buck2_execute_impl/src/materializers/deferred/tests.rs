@@ -553,6 +553,7 @@ mod state_machine {
             MaterializerSubscriptionOperation::Create { sender }.execute(&mut processor);
             recv.await.unwrap()
         };
+        let inflight = processor.inflight.dupe();
 
         let command_thread = thread_spawn("buck2-dm", {
             move || {
@@ -587,6 +588,7 @@ mod state_machine {
                     num_entries_from_sqlite: 0,
                 },
                 stats,
+                inflight,
             },
             handle,
             daemon_dispatcher_events,
