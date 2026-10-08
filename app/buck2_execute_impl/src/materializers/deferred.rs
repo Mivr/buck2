@@ -315,6 +315,21 @@ impl<T> MaterializerSender<T> {
         res
     }
 
+    /// Queue a command without dropping the clean-stale liveliness guard.
+    ///
+    /// `send` drops that guard so a new materializer command interrupts an
+    /// in-progress clean. The clean itself asks whether a path is tracked;
+    /// that query must not cancel the clean it is part of.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn send_without_interrupting_clean(
+        &self,
+        command: MaterializerCommand<T>,
+    ) -> Result<(), mpsc::error::SendError<MaterializerCommand<T>>> {
+        let res = self.high_priority.send(command);
+        self.counters.sent.fetch_add(1, Ordering::Relaxed);
+        res
+    }
+
     fn send_low_priority(
         &self,
         command: LowPriorityMaterializerCommand,

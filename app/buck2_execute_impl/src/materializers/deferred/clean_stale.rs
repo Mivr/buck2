@@ -728,7 +728,7 @@ fn track_cover_probe<T: IoHandler>(
     Arc::new(move |path: &ProjectRelativePath| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if command_sender
-            .send(MaterializerCommand::PathIsTracked {
+            .send_without_interrupting_clean(MaterializerCommand::PathIsTracked {
                 path: path.to_owned(),
                 reply: tx,
             })
