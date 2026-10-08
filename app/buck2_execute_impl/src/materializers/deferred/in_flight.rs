@@ -244,7 +244,7 @@ mod tests {
     fn begin_blocks_until_an_in_progress_delete_finishes() {
         let set = Arc::new(InFlightOutputSet::new());
         let output = path("buck-out/v2/gen/cfg/LPPR/extras/libcrate");
-        let entered = Arc::new(std::sync::Barrier::new(2));
+        let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(std::sync::Barrier::new(2));
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let begun = Arc::new(AtomicBool::new(false));
@@ -260,7 +260,7 @@ mod tests {
                 .clean_untracked_path(
                     output_delete.as_ref(),
                     || {
-                        entered_delete.wait();
+                        entered_delete.store(true, Ordering::SeqCst);
                         release_delete.wait();
                         false
                     },
@@ -272,7 +272,17 @@ mod tests {
                 .unwrap();
         });
 
-        entered.wait();
+        // Replacing `clean_untracked_path` with `Ok(true)` / `Ok(false)` never
+        // calls `tracked`, so a barrier here would wait until the mutant
+        // timeout. Fail the test instead.
+        let entered_by = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !entered.load(Ordering::SeqCst) {
+            if std::time::Instant::now() > entered_by {
+                deleter.join().unwrap();
+                panic!("clean_untracked_path returned without calling tracked()");
+            }
+            std::thread::yield_now();
+        }
         let set_begin = set.clone();
         let order_begin = order.clone();
         let begun_flag = begun.clone();

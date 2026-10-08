@@ -176,6 +176,12 @@ mod state_machine {
         fail: Mutex<bool>,
         fail_paths: Mutex<Vec<ProjectRelativePathBuf>>,
         fail_read_dirs: Mutex<Vec<AbsNormPathBuf>>,
+        /// `read_dir_items` returns these errors instead of listing `path`.
+        #[allocative(skip)]
+        injected_dir_items: Mutex<Vec<(AbsNormPathBuf, Vec<std::io::ErrorKind>)>>,
+        /// Every ancestor-walk stat returns this kind, when set.
+        #[allocative(skip)]
+        injected_metadata_kind: Mutex<Option<std::io::ErrorKind>>,
         fail_next_invalidated_cleans: Mutex<usize>,
         invalidated_clean_attempts: Mutex<usize>,
         // If set, add a sleep when materializing to simulate a long materialization period
@@ -218,6 +224,14 @@ mod state_machine {
             *self.fail_read_dirs.lock() = paths;
         }
 
+        fn set_injected_dir_items(&self, path: AbsNormPathBuf, kinds: Vec<std::io::ErrorKind>) {
+            self.injected_dir_items.lock().push((path, kinds));
+        }
+
+        fn set_injected_metadata_kind(&self, kind: std::io::ErrorKind) {
+            *self.injected_metadata_kind.lock() = Some(kind);
+        }
+
         fn set_fail_next_invalidated_cleans(&self, count: usize) {
             *self.fail_next_invalidated_cleans.lock() = count;
         }
@@ -232,6 +246,8 @@ mod state_machine {
                 fail: Default::default(),
                 fail_paths: Default::default(),
                 fail_read_dirs: Default::default(),
+                injected_dir_items: Default::default(),
+                injected_metadata_kind: Default::default(),
                 fail_next_invalidated_cleans: Default::default(),
                 invalidated_clean_attempts: Default::default(),
                 materialization_config: BuckMutMap::default(),
@@ -385,6 +401,32 @@ mod state_machine {
                 barriers.as_ref().1.wait();
             }
             fs_util::read_dir(path)
+        }
+
+        fn injected_read_dir_items(
+            &self,
+            path: &AbsNormPathBuf,
+        ) -> Option<Vec<std::io::Result<buck2_fs::fs_util::DirEntry>>> {
+            self.injected_dir_items
+                .lock()
+                .iter()
+                .find(|(injected, _)| injected == path)
+                .map(|(_, kinds)| {
+                    kinds
+                        .iter()
+                        .map(|kind| Err(std::io::Error::new(*kind, "injected dir entry error")))
+                        .collect()
+                })
+        }
+
+        fn dir_entry_metadata(
+            &self,
+            entry: &buck2_fs::fs_util::DirEntry,
+        ) -> std::io::Result<std::fs::Metadata> {
+            if let Some(kind) = *self.injected_metadata_kind.lock() {
+                return Err(std::io::Error::new(kind, "injected metadata error"));
+            }
+            entry.metadata()
         }
 
         fn buck_out_path(&self) -> &ProjectRelativePathBuf {
@@ -1317,8 +1359,14 @@ mod state_machine {
             // We need to yield to let the materialization task run. If we had a handle to it, we'd
             // just await it, but the subscription isn't retaining those handles.
             let mut log = Vec::new();
+            let mut spins = 0usize;
             while log.len() < 2 {
                 log.extend(dm.io.take_log());
+                spins += 1;
+                assert!(
+                    spins < 100_000,
+                    "materialization did not run after {spins} yields"
+                );
                 tokio::task::yield_now().await;
             }
 
@@ -1863,6 +1911,339 @@ mod state_machine {
                  delete — four skips total: sizing the unreadable dir, sizing the file \
                  in the non-traversable dir, and the two failed deletions"
             );
+            Ok(())
+        })
+        .await
+    }
+
+    fn clean_everything() -> CleanStaleArtifactsArgs {
+        CleanStaleArtifactsArgs {
+            policy: CleanStaleArtifactsPolicy::Explicit {
+                keep_since_time: jiff::Timestamp::MAX,
+                adaptive_low_disk_threshold: None,
+                adaptive_min_ttl: None,
+                adaptive_unmaterialize_active: false,
+            },
+            dry_run: false,
+            tracked_only: false,
+        }
+    }
+
+    #[test]
+    fn test_path_is_tracked_debug_names_the_path() {
+        let (reply, _recv) = std::sync::mpsc::sync_channel(1);
+        let path = make_path("buck-out/v2/gen/extras/libcrate");
+        let cmd = MaterializerCommand::<StubIoHandler>::PathIsTracked {
+            path: path.clone(),
+            reply,
+        };
+        let rendered = format!("{cmd:?}");
+        assert!(
+            rendered.contains("PathIsTracked") && rendered.contains("libcrate"),
+            "{rendered}"
+        );
+    }
+
+    /// An in-flight output and the directories above it stay on disk. A sibling
+    /// under the same ancestor is deleted. A stale tracked artifact that is
+    /// also in flight stays in the tree. After `end`, the former output is
+    /// ordinary untracked garbage and the next scan deletes it.
+    #[tokio::test]
+    async fn test_clean_stale_spares_in_flight_output() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let tracked = make_path(SAMPLE_BUCK_OUT_PATH);
+            let project_root = temp_root();
+            let io = Arc::new(StubIoHandler::new(project_root.clone()));
+            let (dm, mut handle, _) = make_materializer(io.dupe(), None).await;
+            materialize_write(&tracked, b"contents", &mut handle, &dm).await?;
+            dm.abort();
+            let (dm, _, _) = make_materializer(io, None).await;
+
+            let output = make_path("buck-out/v2/gen/extras/libcrate");
+            let nested = make_path("buck-out/v2/gen/extras/mid/libcrate");
+            let under_file = make_path("buck-out/v2/gen/extras/notdir/child");
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/extras/libcrate/keep"));
+            let nested_keep =
+                project_root.resolve(make_path("buck-out/v2/gen/extras/mid/libcrate/keep"));
+            let sibling = project_root.resolve(make_path("buck-out/v2/gen/extras/libother/junk"));
+            let nested_garbage =
+                project_root.resolve(make_path("buck-out/v2/gen/extras/mid/garbage/junk"));
+            let ancestor_file = project_root.resolve(make_path("buck-out/v2/gen/extras/notdir"));
+            // Direct child of `gen`, so `visit` (not the ancestor walk) sees a
+            // file that is an ancestor of an in-flight path.
+            let flat_file = project_root.resolve(make_path("buck-out/v2/gen/notdir"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            fs_util::create_dir_all(sibling.parent().unwrap())?;
+            fs_util::write(&sibling, b"x")?;
+            fs_util::create_dir_all(nested_keep.parent().unwrap())?;
+            fs_util::write(&nested_keep, b"keep")?;
+            fs_util::create_dir_all(nested_garbage.parent().unwrap())?;
+            fs_util::write(&nested_garbage, b"x")?;
+            fs_util::write(&ancestor_file, b"file")?;
+            fs_util::write(&flat_file, b"file")?;
+
+            dm.begin_in_flight_outputs(&[
+                output.clone(),
+                nested.clone(),
+                under_file.clone(),
+                make_path("buck-out/v2/gen/notdir/child"),
+                tracked.clone(),
+            ]);
+            dm.clean_stale_artifacts(clean_everything()).await?;
+
+            assert!(
+                fs_util::try_exists(&keep)?,
+                "in-flight output directory must survive clean-stale"
+            );
+            assert!(
+                fs_util::try_exists(&nested_keep)?,
+                "in-flight output under an untracked ancestor must survive"
+            );
+            assert!(
+                fs_util::try_exists(&ancestor_file)?,
+                "a file that is an ancestor path of an in-flight entry must not be deleted or walked"
+            );
+            assert!(
+                fs_util::try_exists(&flat_file)?,
+                "visit must not walk a file that is an ancestor of an in-flight path"
+            );
+            assert!(
+                !fs_util::try_exists(&sibling)?,
+                "sibling garbage next to an in-flight output must be deleted"
+            );
+            assert!(
+                !fs_util::try_exists(&nested_garbage)?,
+                "garbage under an in-flight ancestor must be deleted"
+            );
+            assert!(
+                dm.has_artifact_at(tracked.clone()).await?,
+                "a stale tracked artifact that is in flight must stay in the tree"
+            );
+            assert!(fs_util::try_exists(
+                &project_root.resolve(&tracked)
+            )?);
+
+            dm.end_in_flight_outputs(&[output.clone(), nested, under_file]);
+            dm.clean_stale_artifacts(clean_everything()).await?;
+            assert!(
+                !fs_util::try_exists(&keep)?,
+                "after end, the output is untracked and clean-stale deletes it"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// `visit_untracked_children` is the walk used for an untracked directory
+    /// that contains an in-flight output. Mode 000 on that directory must be
+    /// skipped and counted, not fail the scan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clean_stale_inflight_ancestor_unreadable() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let project_root = temp_root();
+            let io = Arc::new(StubIoHandler::new(project_root.clone()));
+            let (dm, _, _) = make_materializer(io, None).await;
+
+            let locked = project_root.resolve(make_path("buck-out/v2/gen/locked"));
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/locked/libcrate/keep"));
+            let trash = project_root.resolve(make_path("buck-out/v2/gen/trash/junk"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            fs_util::create_dir_all(trash.parent().unwrap())?;
+            fs_util::write(&trash, b"x")?;
+            fs_util::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+
+            dm.begin_in_flight_outputs(&[make_path("buck-out/v2/gen/locked/libcrate")]);
+            let res = dm.clean_stale_artifacts(clean_everything()).await;
+            fs_util::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+            let res = res?;
+            let skipped = res
+                .stats
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", res.message.unwrap()))
+                .skipped_unreadable_count;
+            assert_eq!(skipped, 1, "the unreadable in-flight ancestor is one skip");
+            assert!(!fs_util::try_exists(&trash)?, "readable garbage is still deleted");
+            assert!(fs_util::try_exists(&keep)?);
+            Ok(())
+        })
+        .await
+    }
+
+    /// A listed-but-not-traversable ancestor (mode 444) yields a stat error for
+    /// each child. Those errors are counted and the scan continues.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clean_stale_inflight_ancestor_not_traversable() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let project_root = temp_root();
+            let io = Arc::new(StubIoHandler::new(project_root.clone()));
+            let (dm, _, _) = make_materializer(io, None).await;
+
+            let sealed = project_root.resolve(make_path("buck-out/v2/gen/sealed"));
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/sealed/libcrate/keep"));
+            let side = project_root.resolve(make_path("buck-out/v2/gen/sealed/side"));
+            let trash = project_root.resolve(make_path("buck-out/v2/gen/trash/junk"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            fs_util::write(&side, b"x")?;
+            fs_util::create_dir_all(trash.parent().unwrap())?;
+            fs_util::write(&trash, b"x")?;
+            fs_util::set_permissions(&sealed, std::fs::Permissions::from_mode(0o444))?;
+
+            dm.begin_in_flight_outputs(&[make_path("buck-out/v2/gen/sealed/libcrate")]);
+            let res = dm.clean_stale_artifacts(clean_everything()).await;
+            fs_util::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755))?;
+            let res = res?;
+            let skipped = res
+                .stats
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", res.message.unwrap()))
+                .skipped_unreadable_count;
+            assert_eq!(
+                skipped, 2,
+                "each child of the non-traversable ancestor is one skip"
+            );
+            assert!(!fs_util::try_exists(&trash)?);
+            assert!(fs_util::try_exists(&keep)?);
+            Ok(())
+        })
+        .await
+    }
+
+    /// `std::fs::ReadDir` does not yield `Err` on xfs. The stub injects entry
+    /// errors so a permission error is counted and any other error fails the scan.
+    #[tokio::test]
+    async fn test_clean_stale_inflight_ancestor_dir_entry_errors() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let project_root = temp_root();
+            let locked = project_root.resolve(make_path("buck-out/v2/gen/locked"));
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/locked/libcrate/keep"));
+            let trash = project_root.resolve(make_path("buck-out/v2/gen/trash/junk"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            fs_util::create_dir_all(trash.parent().unwrap())?;
+            fs_util::write(&trash, b"x")?;
+            let io = Arc::new(StubIoHandler::new(project_root));
+            io.set_injected_dir_items(
+                locked,
+                vec![
+                    std::io::ErrorKind::PermissionDenied,
+                    std::io::ErrorKind::PermissionDenied,
+                ],
+            );
+            let (dm, _, _) = make_materializer(io, None).await;
+            dm.begin_in_flight_outputs(&[make_path("buck-out/v2/gen/locked/libcrate")]);
+            let res = dm.clean_stale_artifacts(clean_everything()).await?;
+            let skipped = res
+                .stats
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", res.message.unwrap()))
+                .skipped_unreadable_count;
+            assert_eq!(skipped, 2);
+            assert!(!fs_util::try_exists(&trash)?);
+            assert!(fs_util::try_exists(&keep)?);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_clean_stale_inflight_ancestor_dir_entry_other_error() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let project_root = temp_root();
+            let locked = project_root.resolve(make_path("buck-out/v2/gen/locked"));
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/locked/libcrate/keep"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            let io = Arc::new(StubIoHandler::new(project_root));
+            io.set_injected_dir_items(locked, vec![std::io::ErrorKind::NotFound]);
+            let (dm, _, _) = make_materializer(io, None).await;
+            dm.begin_in_flight_outputs(&[make_path("buck-out/v2/gen/locked/libcrate")]);
+            let Err(error) = dm.clean_stale_artifacts(clean_everything()).await else {
+                panic!("a non-permission dir entry error must fail the scan");
+            };
+            assert!(
+                format!("{error:#}").contains("injected dir entry error"),
+                "{error:#}"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_clean_stale_inflight_ancestor_metadata_other_error() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let project_root = temp_root();
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/sealed/libcrate/keep"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            let io = Arc::new(StubIoHandler::new(project_root));
+            io.set_injected_metadata_kind(std::io::ErrorKind::NotFound);
+            let (dm, _, _) = make_materializer(io, None).await;
+            dm.begin_in_flight_outputs(&[make_path("buck-out/v2/gen/sealed/libcrate")]);
+            let Err(error) = dm.clean_stale_artifacts(clean_everything()).await else {
+                panic!("a non-permission stat error must fail the scan");
+            };
+            assert!(
+                format!("{error:#}").contains("injected metadata error"),
+                "{error:#}"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// A non-permission `read_dir` error under an in-flight ancestor fails the
+    /// scan. Treating every error as permission-denied would hide it.
+    #[tokio::test]
+    async fn test_clean_stale_inflight_ancestor_read_dir_error() -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let project_root = temp_root();
+            let boom = project_root.resolve(make_path("buck-out/v2/gen/boom"));
+            let keep = project_root.resolve(make_path("buck-out/v2/gen/boom/libcrate/keep"));
+            fs_util::create_dir_all(keep.parent().unwrap())?;
+            fs_util::write(&keep, b"keep")?;
+            let io = Arc::new(StubIoHandler::new(project_root));
+            io.set_fail_read_dirs(vec![boom]);
+            let (dm, _, _) = make_materializer(io, None).await;
+            dm.begin_in_flight_outputs(&[make_path("buck-out/v2/gen/boom/libcrate")]);
+            let Err(error) = dm.clean_stale_artifacts(clean_everything()).await else {
+                panic!("injected read_dir error must fail the scan");
+            };
+            assert!(
+                format!("{error:#}").contains("Injected clean-stale scan error"),
+                "{error:#}"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// Deleting `tmp/keep` would remove a tracked artifact that lives under it.
+    /// The tree-cover probe must keep that directory and still delete `tmp/junk`.
+    #[tokio::test]
+    async fn test_clean_scratch_keeps_directory_covering_tracked_artifact()
+    -> buck2_error::Result<()> {
+        ignore_stack_overflow_checks_for_future(async {
+            let tracked = make_path("buck-out/v2/tmp/keep/file");
+            let project_root = temp_root();
+            let io = Arc::new(StubIoHandler::new(project_root.clone()));
+            let (dm, mut handle, _) = make_materializer(io.dupe(), None).await;
+            materialize_write(&tracked, b"contents", &mut handle, &dm).await?;
+            let junk = project_root.resolve(make_path("buck-out/v2/tmp/junk/x"));
+            fs_util::create_dir_all(junk.parent().unwrap())?;
+            fs_util::write(&junk, b"x")?;
+
+            dm.clean_scratch().await?;
+            assert!(
+                fs_util::try_exists(&project_root.resolve(&tracked))?,
+                "scratch sweep must not delete a directory that contains a tracked artifact"
+            );
+            assert!(!fs_util::try_exists(&junk)?);
             Ok(())
         })
         .await

@@ -49,6 +49,7 @@ use buck2_execute::re::error::RemoteExecutionError;
 use buck2_execute::re::manager::ReConnectionManager;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::fs_util::DirEntry;
 use buck2_fs::fs_util::ReadDir;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_hash::BuckMutMap;
@@ -157,6 +158,33 @@ pub trait IoHandler: Sized + Sync + Send + 'static {
     ) -> Option<BoxFuture<'static, buck2_error::Result<()>>>;
 
     fn read_dir(&self, path: &AbsNormPathBuf) -> buck2_error::Result<ReadDir>;
+
+    /// Directory entries for the clean-stale ancestor walk. The default lists
+    /// `path`. Tests inject `Err` items; `std::fs::ReadDir` cannot.
+    /// Test hook. Production returns `None` and the walk lists `path`.
+    fn injected_read_dir_items(
+        &self,
+        _path: &AbsNormPathBuf,
+    ) -> Option<Vec<std::io::Result<DirEntry>>> {
+        None
+    }
+
+    fn read_dir_items(
+        &self,
+        path: &AbsNormPathBuf,
+    ) -> buck2_error::Result<Vec<std::io::Result<DirEntry>>> {
+        if let Some(injected) = self.injected_read_dir_items(path) {
+            return Ok(injected);
+        }
+        let read_dir = self.read_dir(path)?;
+        Ok(read_dir.collect())
+    }
+
+    /// Stat used by the ancestor walk. `DirEntry::file_type` trusts `d_type`
+    /// and does not notice a missing search bit.
+    fn dir_entry_metadata(&self, entry: &DirEntry) -> std::io::Result<std::fs::Metadata> {
+        entry.metadata()
+    }
     fn buck_out_path(&self) -> &ProjectRelativePathBuf;
     fn re_client_manager(&self) -> &Arc<ReConnectionManager>;
     fn fs(&self) -> &ProjectRoot;
@@ -723,5 +751,37 @@ impl IoRequest for CleanIoRequest {
         );
 
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+    use buck2_execute::digest_config::DigestConfig;
+    use dupe::Dupe;
+
+    use super::*;
+
+    #[test]
+    fn read_dir_items_lists_a_real_directory() {
+        let temp = ProjectRootTemp::new().unwrap();
+        let fs = temp.path();
+        let dir = ProjectRelativePathBuf::unchecked_new("listed".to_owned());
+        let file = dir.join(
+            buck2_fs::paths::forward_rel_path::ForwardRelativePath::new("marker").unwrap(),
+        );
+        fs_util::create_dir_all(fs.resolve(&dir)).unwrap();
+        fs_util::write(fs.resolve(&file), b"x").unwrap();
+        let io = NoDiskIoHandler::new(
+            fs.dupe(),
+            DigestConfig::testing_default(),
+            ProjectRelativePathBuf::unchecked_new("buck-out/v2".to_owned()),
+        );
+        let items = IoHandler::read_dir_items(&io, &fs.resolve(&dir)).unwrap();
+        assert!(
+            items.iter().any(|entry| entry.is_ok()),
+            "read_dir_items must return the directory's entries"
+        );
     }
 }

@@ -2006,4 +2006,70 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_create_output_dirs_protects_until_guard_drop() -> buck2_error::Result<()> {
+        use buck2_core::fs::buck_out_path::BuckOutTestPath;
+        use buck2_execute::execute::request::CommandExecutionPaths;
+        use buck2_execute::execute::request::OutputCreationBehavior;
+        use buck2_execute::materialize::materializer::Materializer;
+        use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+        use buck2_hash::BuckIndexSet;
+        use dupe::Dupe;
+
+        let temp = ProjectRootTemp::new().unwrap();
+        let project_fs = temp.path();
+        let artifact_fs = artifact_fs(project_fs.dupe());
+        let dm = Arc::new(NoDiskDeferredMaterializer::testing_new_no_disk(
+            project_fs.dupe(),
+        )?);
+        let output = BuckOutTestPath::new(
+            ForwardRelativePath::new("buck-out/v2/gen/extras")?.to_buf(),
+            ForwardRelativePath::new("libcrate")?.to_buf(),
+        );
+        let mut outputs = BuckIndexSet::new();
+        outputs.insert(CommandExecutionOutput::TestPath {
+            path: output,
+            create: OutputCreationBehavior::Parent,
+        });
+        let mut request = CommandExecutionRequest::new(
+            Vec::new(),
+            Vec::new(),
+            CommandExecutionPaths::new(
+                Vec::new(),
+                outputs,
+                &artifact_fs,
+                DigestConfig::testing_default(),
+                None,
+            )?,
+            Default::default(),
+        );
+        request.outputs_cleanup = false;
+        let paths = create_output_dirs(
+            &artifact_fs,
+            &request,
+            dm.as_ref(),
+            &DummyBlockingExecutor {
+                fs: project_fs.dupe(),
+            },
+            CancellationContext::testing(),
+        )
+        .await?;
+        let expected = ProjectRelativePathBuf::unchecked_new("buck-out/v2/gen/extras/libcrate".into());
+        assert_eq!(paths, vec![expected.clone()]);
+
+        let materializer: Arc<dyn Materializer> = dm.dupe();
+        {
+            let _guard = InFlightOutputGuard::begin(materializer, paths);
+            assert!(
+                dm.testing_output_is_protected(&expected),
+                "create_output_dirs must hand the output to the in-flight guard"
+            );
+        }
+        assert!(
+            !dm.testing_output_is_protected(&expected),
+            "dropping the guard must release the output"
+        );
+        Ok(())
+    }
 }

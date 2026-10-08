@@ -154,6 +154,13 @@ pub struct DeferredMaterializerAccessor<T: IoHandler + 'static> {
 pub type DeferredMaterializer = DeferredMaterializerAccessor<DefaultIoHandler>;
 pub type NoDiskDeferredMaterializer = DeferredMaterializerAccessor<NoDiskIoHandler>;
 
+impl<T: IoHandler> DeferredMaterializerAccessor<T> {
+    #[cfg(test)]
+    pub(crate) fn testing_output_is_protected(&self, path: &ProjectRelativePathBuf) -> bool {
+        self.inflight.relation(path.as_ref()) == in_flight::InFlightRelation::Protected
+    }
+}
+
 impl<T: IoHandler> Drop for DeferredMaterializerAccessor<T> {
     fn drop(&mut self) {
         // We don't try to stop the underlying thread, since in practice when we drop the

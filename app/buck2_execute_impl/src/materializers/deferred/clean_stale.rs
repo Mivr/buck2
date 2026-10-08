@@ -1283,7 +1283,7 @@ impl<T: IoHandler> StaleFinder<'_, T> {
     /// Classify its children. Do not mark `path` itself for deletion.
     fn visit_untracked_children(&mut self, path: &ProjectRelativePath) -> buck2_error::Result<()> {
         let abs_path = self.io.fs().resolve(path);
-        let read_dir = match self.io.read_dir(&abs_path) {
+        let read_dir = match self.io.read_dir_items(&abs_path) {
             Ok(read_dir) => read_dir,
             Err(e) if e.has_tag(ErrorTag::IoPermissionDenied) => {
                 tracing::warn!("Skipping unreadable directory in clean --stale scan: {e:#}");
@@ -1308,8 +1308,11 @@ impl<T: IoHandler> StaleFinder<'_, T> {
                 continue;
             };
             let child_path = path.join(file_name);
-            let file_type = match child.file_type() {
-                Ok(file_type) => FileType::from(file_type),
+            // `file_type()` uses `d_type` and succeeds on xfs without search
+            // permission. Statting notices a directory that is listed but not
+            // traversable (mode 444).
+            let file_type = match self.io.dir_entry_metadata(&child) {
+                Ok(metadata) => FileType::from(metadata.file_type()),
                 Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                     tracing::warn!("Skipping unstatable entry in clean --stale scan: {e:#}");
                     *self.skipped_unreadable_count += 1;
