@@ -202,14 +202,22 @@ fn create_endpoint(
     Ok(endpoint)
 }
 
-/// Create a lazy channel from an endpoint.
-fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
-    // Since we are creating the HttpConnector ourselves, any TCP
-    // settings (tcp_nodelay, tcp_keepalive, connect_timeout), need to
-    // be set here instead of on the endpoint
+/// The TCP connector of every channel. Since we are creating the HttpConnector
+/// ourselves, any TCP settings (tcp_nodelay, tcp_keepalive, connect_timeout)
+/// need to be set here instead of on the endpoint. `HttpConnector::new()`
+/// leaves Nagle on, unlike tonic's own connector: without `set_nodelay(true)`
+/// the small writes of a gRPC call wait for the peer's delayed ACK (about 40 ms
+/// on Linux), once or more per call.
+fn http_connector() -> HttpConnector {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
-    let connector = CountingConnector::new(http);
+    http.set_nodelay(true);
+    http
+}
+
+/// Create a lazy channel from an endpoint.
+fn channel_from_endpoint(endpoint: &tonic::transport::Endpoint) -> Channel {
+    let connector = CountingConnector::new(http_connector());
 
     // We need to use a lazy channel so the pool isn't blocked waiting for new
     // connection IO
@@ -474,8 +482,23 @@ impl ChannelPool {
 #[cfg(test)]
 mod tests {
     use tonic::transport::Uri;
+    use tower::Service;
 
+    use super::http_connector;
     use super::prepare_uri;
+
+    #[tokio::test]
+    async fn connections_have_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let uri: Uri = format!("http://{address}/").parse().unwrap();
+
+        let io = http_connector().call(uri).await.unwrap();
+        accept.await.unwrap();
+
+        assert!(io.inner().nodelay().unwrap());
+    }
 
     #[test]
     fn prepare_uri_adds_root_path_when_missing() {
